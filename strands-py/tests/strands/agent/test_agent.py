@@ -28,6 +28,8 @@ from strands.agent.state import AgentState
 from strands.handlers.callback_handler import PrintingCallbackHandler, null_callback_handler
 from strands.hooks import BeforeInvocationEvent, BeforeModelCallEvent, BeforeToolCallEvent, MessageAddedEvent
 from strands.interrupt import Interrupt, PendingToolExecution
+from strands.interventions.actions import Guide, Proceed
+from strands.interventions.handler import InterventionHandler
 from strands.memory import MemoryManager, MemoryManagerConfig
 from strands.models.bedrock import DEFAULT_BEDROCK_MODEL_ID, BedrockModel
 from strands.models.routing import ModelRouter
@@ -4564,40 +4566,107 @@ def test_agent_keeps_content_filtered_partial_output_out_of_history_and_next_req
     }
 
 
-def test_agent_redacts_prompt_not_guide_feedback_on_triggered_guardrail():
-    """Guardrail redaction skips a Guide feedback message appended after the prompt (#6275)."""
-    from strands.interventions.actions import Guide
-    from strands.interventions.handler import InterventionHandler
+class _GuideOnce(InterventionHandler):
+    """Returns Guide feedback the first time the configured lifecycle method runs."""
 
-    class GuideOnce(InterventionHandler):
-        name = "guide-once"
+    name = "guide-once"
 
-        async def before_model_call(self, event):
-            return Guide(feedback="be concise")
+    def __init__(self) -> None:
+        self.guided = False
 
-    mocked_model = MockedModelProvider(
-        [{"redactedUserContent": "BLOCKED!", "redactedAssistantContent": "INPUT BLOCKED!"}]
-    )
-    test_session_id = str(uuid4())
-    repository = MockedSessionRepository()
-    agent = Agent(
-        model=mocked_model,
+    def _guide_once(self):
+        if self.guided:
+            return Proceed()
+        self.guided = True
+        return Guide(feedback="be concise")
+
+
+class _GuideBeforeModelCall(_GuideOnce):
+    async def before_model_call(self, event):
+        return self._guide_once()
+
+
+class _GuideAfterModelCall(_GuideOnce):
+    async def after_model_call(self, event):
+        return self._guide_once()
+
+
+def _texts(messages):
+    return [block.get("text") or block["toolResult"]["content"][0]["text"] for m in messages for block in m["content"]]
+
+
+def _agent_with_session(model, repository, session_id, **kwargs):
+    return Agent(
+        model=model,
         callback_handler=None,
-        interventions=[GuideOnce()],
-        session_manager=RepositorySessionManager(session_id=test_session_id, session_repository=repository),
+        session_manager=RepositorySessionManager(session_id=session_id, session_repository=repository),
+        **kwargs,
     )
+
+
+@pytest.mark.parametrize(
+    ("handler", "responses"),
+    [
+        (_GuideBeforeModelCall(), [{"redactedUserContent": "BLOCKED!", "redactedAssistantContent": "INPUT BLOCKED!"}]),
+        (
+            _GuideAfterModelCall(),
+            [
+                {"role": "assistant", "content": [{"text": "first draft"}]},
+                {"redactedUserContent": "BLOCKED!", "redactedAssistantContent": "INPUT BLOCKED!"},
+            ],
+        ),
+    ],
+)
+def test_agent_redacts_prompt_not_guide_feedback_on_triggered_guardrail(handler, responses):
+    """Guardrail redaction skips Guide feedback appended after the prompt (#6275)."""
+    session_id = str(uuid4())
+    repository = MockedSessionRepository()
+    agent = _agent_with_session(MockedModelProvider(responses), repository, session_id, interventions=[handler])
 
     agent("tell me SECRET-PROMPT")
 
-    assert [m["content"][0]["text"] for m in agent.messages] == [
-        "BLOCKED!",
-        "[guide-once] be concise",
-        "INPUT BLOCKED!",
-    ]
-
-    restored = Agent(
-        model=mocked_model,
-        callback_handler=None,
-        session_manager=RepositorySessionManager(session_id=test_session_id, session_repository=repository),
+    texts = _texts(agent.messages)
+    assert texts[0] == "BLOCKED!"
+    assert "[guide-once] be concise" in texts
+    assert "tell me SECRET-PROMPT" not in texts
+    assert agent._intervention_registry._is_feedback_message(
+        next(m for m in agent.messages if m["content"][0].get("text") == "[guide-once] be concise")
     )
-    assert restored.messages[0]["content"] == [{"text": "BLOCKED!"}]
+
+    # Guide feedback is not written to the session, so the restored history lacks it.
+    restored = _agent_with_session(MockedModelProvider([]), repository, session_id)
+    assert _texts(restored.messages) == [t for t in texts if t != "[guide-once] be concise"]
+
+
+def test_agent_redacts_tool_result_not_guide_feedback_on_triggered_guardrail():
+    """After a tool turn, redaction lands on the tool result as it does without a Guide (#6275)."""
+
+    @strands.tool
+    def probe() -> str:
+        """Return a secret."""
+        return "SECRET-RESULT"
+
+    class GuideOnSecondModelCall(InterventionHandler):
+        name = "guide-once"
+
+        def __init__(self) -> None:
+            self.calls = 0
+
+        async def before_model_call(self, event):
+            self.calls += 1
+            return Guide(feedback="be concise") if self.calls == 2 else Proceed()
+
+    model = MockedModelProvider(
+        [
+            {"role": "assistant", "content": [{"toolUse": {"toolUseId": "t1", "name": "probe", "input": {}}}]},
+            {"redactedUserContent": "BLOCKED!", "redactedAssistantContent": "INPUT BLOCKED!"},
+        ]
+    )
+    agent = Agent(model=model, tools=[probe], callback_handler=None, interventions=[GuideOnSecondModelCall()])
+
+    agent("call probe")
+
+    tool_result = next(block["toolResult"] for m in agent.messages for block in m["content"] if "toolResult" in block)
+    assert tool_result["toolUseId"] == "t1"
+    assert tool_result["content"] == [{"text": "BLOCKED!"}]
+    assert agent.messages[-2]["content"] == [{"text": "[guide-once] be concise"}]

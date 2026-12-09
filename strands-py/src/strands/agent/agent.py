@@ -2373,12 +2373,13 @@ class Agent(AgentBase, LocalAgent):
             redact_message: redact message to be replaced
         """
         # Session managers and hooks may append other messages after the user turn, and Guide feedback
-        # from an intervention handler is a user-role message the caller did not send.
+        # from an intervention handler is a user-role message the caller did not send. When feedback is the only
+        # user message, nothing is redacted.
         last_user_message = next(
             (
                 message
                 for message in reversed(self.messages)
-                if message["role"] == "user" and not self._intervention_registry.is_feedback_message(message)
+                if message["role"] == "user" and not self._intervention_registry._is_feedback_message(message)
             ),
             None,
         )

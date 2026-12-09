@@ -53,11 +53,15 @@ class InterventionRegistry:
         self._feedback_tracking_ids: set[str] = set()
         self._register_hooks(hook_registry)
 
-    def is_feedback_message(self, message: Message) -> bool:
-        """Whether ``message`` is Guide feedback that this registry appended, rather than caller input."""
+    def _is_feedback_message(self, message: Message) -> bool:
+        """Whether ``message`` is Guide feedback that this registry appended, rather than caller input.
+
+        The ids live in memory only, so feedback restored from a snapshot or session is not recognized.
+        """
         return message.get("tracking_id") in self._feedback_tracking_ids
 
     def _append_feedback(self, event: LifecycleEvent, feedback: str) -> None:
+        """Append Guide feedback as a user message and remember it as SDK-injected."""
         tracking_id = _generate_tracking_id()
         self._feedback_tracking_ids.add(tracking_id)
         event.agent.messages.append({"role": "user", "content": [{"text": feedback}], "tracking_id": tracking_id})
@@ -73,7 +77,15 @@ class InterventionRegistry:
         base_method = getattr(InterventionHandler, method, None)
         return handler_method is not base_method
 
+    def _forget_removed_feedback(self, event: BeforeInvocationEvent) -> None:
+        """Keep only the ids of feedback messages still in the agent's history, so the set stays bounded."""
+        if self._feedback_tracking_ids:
+            present = {message.get("tracking_id") for message in event.agent.messages}
+            self._feedback_tracking_ids &= present
+
     def _register_hooks(self, hook_registry: HookRegistry) -> None:
+        if any(self._is_overridden(h, m) for h in self._handlers for m in ("before_model_call", "after_model_call")):
+            hook_registry.add_callback(BeforeInvocationEvent, self._forget_removed_feedback)
         if any(self._is_overridden(h, "before_invocation") for h in self._handlers):
             hook_registry.add_callback(
                 BeforeInvocationEvent,
