@@ -29,8 +29,8 @@ type LifecycleMethod = 'beforeInvocation' | 'beforeToolCall' | 'afterToolCall' |
  */
 export class InterventionRegistry {
   private readonly _handlers: InterventionHandler[]
-  // Guide feedback messages this registry appended. Held weakly, so dropped messages are not retained.
-  private readonly _feedbackMessages = new WeakSet<Message>()
+  // Tracking ids of the Guide feedback messages this registry appended. Ids survive clone() and with().
+  private readonly _feedbackTrackingIds = new Set<string>()
 
   constructor(handlers: InterventionHandler[], hookRegistry: HookRegistry) {
     const seen = new Set<string>()
@@ -46,20 +46,29 @@ export class InterventionRegistry {
 
   /**
    * Whether a message is Guide feedback that this registry appended, rather than caller input.
-   * Tracked by identity, so feedback restored from a snapshot or session is not recognized.
+   * Ids are kept in memory only, so feedback restored from a snapshot or session is not recognized.
    *
    * @param message - The message to check
    * @returns True if the registry appended this message as Guide feedback
    * @internal
    */
   isFeedbackMessage(message: Message): boolean {
-    return this._feedbackMessages.has(message)
+    return this._feedbackTrackingIds.has(message.trackingId)
   }
 
   private _appendFeedback(messages: Message[], feedback: string): void {
     const message = new Message({ role: 'user', content: [new TextBlock(feedback)] })
-    this._feedbackMessages.add(message)
+    this._feedbackTrackingIds.add(message.trackingId)
     messages.push(message)
+  }
+
+  // Keeps only ids of feedback still in history, so the set stays bounded.
+  private _forgetRemovedFeedback(event: BeforeInvocationEvent): void {
+    if (this._feedbackTrackingIds.size === 0) return
+    const present = new Set(event.agent.messages.map((m) => m.trackingId))
+    for (const id of this._feedbackTrackingIds) {
+      if (!present.has(id)) this._feedbackTrackingIds.delete(id)
+    }
   }
 
   /** Registered handlers in registration order. */
@@ -68,6 +77,15 @@ export class InterventionRegistry {
   }
 
   private _registerHooks(hookRegistry: HookRegistry): void {
+    if (
+      this._handlers.some(
+        (h) =>
+          h.beforeModelCall !== InterventionHandler.prototype.beforeModelCall ||
+          h.afterModelCall !== InterventionHandler.prototype.afterModelCall
+      )
+    ) {
+      hookRegistry.addCallback(BeforeInvocationEvent, (e) => this._forgetRemovedFeedback(e))
+    }
     if (this._handlers.some((h) => h.beforeInvocation !== InterventionHandler.prototype.beforeInvocation)) {
       hookRegistry.addCallback(BeforeInvocationEvent, (e) => this._onBeforeInvocation(e), {
         order: HookOrder.INTERVENTION_INPUT,

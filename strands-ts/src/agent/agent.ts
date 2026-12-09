@@ -3106,9 +3106,7 @@ export class Agent implements LocalAgent, InvokableAgent {
    * @param redactMessage - The redaction message to replace the content with
    */
   private async _redactLastUserMessage(redactMessage: string): Promise<void> {
-    // Session managers and hooks may append non-user messages after the user turn, and Guide feedback from
-    // an intervention handler is a user-role message the caller did not send. When feedback is the only
-    // user message, nothing is redacted.
+    // Skip messages appended after the user turn: non-user messages from hooks, and Guide feedback.
     let lastUserIndex = this.messages.length - 1
     while (
       lastUserIndex >= 0 &&
