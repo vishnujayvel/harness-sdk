@@ -386,13 +386,22 @@ fn format_assistant_message(content: &[ContentBlock]) -> Result<Option<JsonValue
     Ok(Some(JsonValue::Object(message)))
 }
 
-/// Stream state of the Chat Completions adapter (`ChatStreamState` and the active tool calls).
+/// Stream state of the Chat Completions adapter (`ChatStreamState` and the buffered tool calls).
 #[derive(Debug, Default)]
 pub(super) struct ChatStreamState {
     message_started: bool,
     text_content_block_started: bool,
-    /// Indexes of tool calls whose block is open, in the order they started.
-    active_tool_calls: Vec<u64>,
+    /// Tool calls by stream index, in the order they started. Parallel calls can stream in separate chunks with
+    /// their argument deltas interleaved, so each is buffered and emitted as one block when the message finishes.
+    tool_calls: Vec<(u64, BufferedToolCall)>,
+}
+
+/// A streamed tool call: its name and id, and the argument deltas received so far.
+#[derive(Debug)]
+struct BufferedToolCall {
+    name: String,
+    tool_use_id: String,
+    input_deltas: Vec<String>,
 }
 
 /// Maps one streamed chunk to SDK events.
@@ -461,26 +470,24 @@ fn map_delta(delta: &JsonValue, state: &mut ChatStreamState, events: &mut Vec<Mo
             .and_then(JsonValue::as_str)
             .filter(|name| !name.is_empty());
         if let (Some(id), Some(name)) = (id, name) {
-            // An open text block would swallow the tool call in aggregation, so it closes first.
-            if state.text_content_block_started {
-                state.text_content_block_started = false;
-                events.push(ModelContentBlockStopEvent::new().into());
-            }
-            events.push(
-                ModelContentBlockStartEvent::new()
-                    .with_start(ToolUseStart::new(name, id))
-                    .into(),
-            );
-            if !state.active_tool_calls.contains(&index) {
-                state.active_tool_calls.push(index);
+            let call = BufferedToolCall {
+                name: name.to_owned(),
+                tool_use_id: id.to_owned(),
+                input_deltas: Vec::new(),
+            };
+            match state.tool_calls.iter_mut().find(|(i, _)| *i == index) {
+                Some((_, existing)) => *existing = call,
+                None => state.tool_calls.push((index, call)),
             }
         }
         let arguments = function
             .and_then(|function| function.get("arguments"))
             .and_then(JsonValue::as_str)
             .filter(|arguments| !arguments.is_empty());
-        if let Some(arguments) = arguments {
-            events.push(ModelContentBlockDeltaEvent::new(ToolUseInputDelta::new(arguments)).into());
+        if let Some(arguments) = arguments
+            && let Some((_, call)) = state.tool_calls.iter_mut().find(|(i, _)| *i == index)
+        {
+            call.input_deltas.push(arguments.to_owned());
         }
     }
 }
@@ -490,7 +497,16 @@ fn finish(finish_reason: &JsonValue, state: &mut ChatStreamState, events: &mut V
         events.push(ModelContentBlockStopEvent::new().into());
         state.text_content_block_started = false;
     }
-    for _ in state.active_tool_calls.drain(..) {
+    // Blocks aggregate one at a time, so buffered parallel calls flush as sequential start/deltas/stop sequences.
+    for (_, call) in state.tool_calls.drain(..) {
+        events.push(
+            ModelContentBlockStartEvent::new()
+                .with_start(ToolUseStart::new(call.name, call.tool_use_id))
+                .into(),
+        );
+        for input in call.input_deltas {
+            events.push(ModelContentBlockDeltaEvent::new(ToolUseInputDelta::new(input)).into());
+        }
         events.push(ModelContentBlockStopEvent::new().into());
     }
     let finish_reason = finish_reason

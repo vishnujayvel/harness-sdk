@@ -496,6 +496,118 @@ mod tool_calling {
         );
     }
 
+    // #6803
+    #[tokio::test]
+    async fn routes_interleaved_argument_deltas_to_their_tool_call() {
+        let client = MockClient::replying(vec![
+            role("assistant"),
+            tool_call(
+                json!({"index": 0, "id": "call_0", "type": "function", "function": {"name": "a", "arguments": "{\"x\":"}}),
+            ),
+            tool_call(
+                json!({"index": 1, "id": "call_1", "type": "function", "function": {"name": "b", "arguments": "{\"y\":"}}),
+            ),
+            tool_call(json!({"index": 0, "function": {"arguments": "1}"}})),
+            tool_call(json!({"index": 1, "function": {"arguments": "2}"}})),
+            finish("tool_calls"),
+        ]);
+        let (_, result) = aggregate(&chat_model(&client), hi()).await.unwrap();
+        assert_eq!(
+            serde_json::to_value(&result.message.content).unwrap(),
+            json!([
+                {"toolUse": {"name": "a", "toolUseId": "call_0", "input": {"x": 1}}},
+                {"toolUse": {"name": "b", "toolUseId": "call_1", "input": {"y": 2}}}
+            ])
+        );
+    }
+
+    #[tokio::test]
+    async fn resets_a_tool_call_whose_id_is_sent_again_and_drops_arguments_before_its_id() {
+        let client = MockClient::replying(vec![
+            role("assistant"),
+            tool_call(json!({"index": 1, "function": {"arguments": "{\"lost\":true}"}})),
+            tool_call(
+                json!({"index": 0, "id": "call_0", "type": "function", "function": {"name": "a", "arguments": "{\"stale\":"}}),
+            ),
+            tool_call(
+                json!({"index": 1, "id": "call_1", "type": "function", "function": {"name": "b", "arguments": "{}"}}),
+            ),
+            tool_call(
+                json!({"index": 0, "id": "call_0b", "type": "function", "function": {"name": "a2", "arguments": "{}"}}),
+            ),
+            finish("tool_calls"),
+        ]);
+        let (_, result) = aggregate(&chat_model(&client), hi()).await.unwrap();
+        assert_eq!(
+            serde_json::to_value(&result.message.content).unwrap(),
+            json!([
+                {"toolUse": {"name": "a2", "toolUseId": "call_0b", "input": {}}},
+                {"toolUse": {"name": "b", "toolUseId": "call_1", "input": {}}}
+            ])
+        );
+    }
+
+    mod aggregation {
+        use super::*;
+
+        #[tokio::test]
+        async fn keeps_every_call_from_parallel_tool_calls_deltas() {
+            let client = MockClient::replying(vec![
+                role("assistant"),
+                tool_call(
+                    json!({"index": 0, "id": "call_1", "type": "function", "function": {"name": "get_weather", "arguments": ""}}),
+                ),
+                tool_call(json!({"index": 0, "function": {"arguments": "{\"city\":"}})),
+                tool_call(json!({"index": 0, "function": {"arguments": "\"Seattle\"}"}})),
+                tool_call(
+                    json!({"index": 1, "id": "call_2", "type": "function", "function": {"name": "get_time", "arguments": ""}}),
+                ),
+                tool_call(json!({"index": 1, "function": {"arguments": "{\"tz\":\"PST\"}"}})),
+                finish("tool_calls"),
+            ]);
+            let (_, result) = aggregate(
+                &chat_model(&client),
+                request(vec![Message::user("Weather and time in Seattle?")]),
+            )
+            .await
+            .unwrap();
+            assert_eq!(result.stop_reason, StopReason::ToolUse);
+            assert_eq!(
+                serde_json::to_value(&result.message.content).unwrap(),
+                json!([
+                    {"toolUse": {"name": "get_weather", "toolUseId": "call_1", "input": {"city": "Seattle"}}},
+                    {"toolUse": {"name": "get_time", "toolUseId": "call_2", "input": {"tz": "PST"}}}
+                ])
+            );
+        }
+
+        #[tokio::test]
+        async fn keeps_text_streamed_before_tool_calls() {
+            let client = MockClient::replying(vec![
+                role("assistant"),
+                content("Let me check the weather for you."),
+                tool_call(
+                    json!({"index": 0, "id": "call_1", "type": "function", "function": {"name": "get_weather", "arguments": "{\"city\":\"Seattle\"}"}}),
+                ),
+                finish("tool_calls"),
+            ]);
+            let (_, result) = aggregate(
+                &chat_model(&client),
+                request(vec![Message::user("What's the weather in Seattle?")]),
+            )
+            .await
+            .unwrap();
+            assert_eq!(result.stop_reason, StopReason::ToolUse);
+            assert_eq!(
+                serde_json::to_value(&result.message.content).unwrap(),
+                json!([
+                    {"text": "Let me check the weather for you."},
+                    {"toolUse": {"name": "get_weather", "toolUseId": "call_1", "input": {"city": "Seattle"}}}
+                ])
+            );
+        }
+    }
+
     #[tokio::test]
     async fn skips_tool_calls_with_invalid_index() {
         let client = MockClient::replying(vec![
