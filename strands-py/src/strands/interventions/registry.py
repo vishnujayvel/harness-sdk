@@ -18,7 +18,7 @@ from ..hooks.events import (
 )
 from ..hooks.registry import HookOrder, HookRegistry
 from ..interrupt import InterruptException
-from ..types.content import _generate_tracking_id
+from ..types.content import Message, _generate_tracking_id
 from .actions import Confirm, Deny, Guide, InterventionAction, LifecycleEvent, Proceed, Transform, default_evaluate
 from .handler import InterventionHandler
 
@@ -49,7 +49,18 @@ class InterventionRegistry:
             seen.add(h.name)
 
         self._handlers = handlers
+        # Tracking ids of the Guide feedback messages this registry appended to the conversation.
+        self._feedback_tracking_ids: set[str] = set()
         self._register_hooks(hook_registry)
+
+    def is_feedback_message(self, message: Message) -> bool:
+        """Whether ``message`` is Guide feedback that this registry appended, rather than caller input."""
+        return message.get("tracking_id") in self._feedback_tracking_ids
+
+    def _append_feedback(self, event: LifecycleEvent, feedback: str) -> None:
+        tracking_id = _generate_tracking_id()
+        self._feedback_tracking_ids.add(tracking_id)
+        event.agent.messages.append({"role": "user", "content": [{"text": feedback}], "tracking_id": tracking_id})
 
     @property
     def handlers(self) -> list[InterventionHandler]:
@@ -164,9 +175,7 @@ class InterventionRegistry:
             event.cancel = f"DENIED: {action.reason}"
             return True
         elif isinstance(action, Guide):
-            event.agent.messages.append(
-                {"role": "user", "content": [{"text": action.feedback}], "tracking_id": _generate_tracking_id()}
-            )
+            self._append_feedback(event, action.feedback)
             return False
         elif isinstance(action, Transform):
             action.apply(event)
@@ -179,9 +188,7 @@ class InterventionRegistry:
     def _apply_after_model_call(self, event: LifecycleEvent, action: InterventionAction, handler_name: str) -> bool:
         if isinstance(action, Guide):
             event.retry = True
-            event.agent.messages.append(
-                {"role": "user", "content": [{"text": action.feedback}], "tracking_id": _generate_tracking_id()}
-            )
+            self._append_feedback(event, action.feedback)
             return False
         elif isinstance(action, Transform):
             action.apply(event)

@@ -4562,3 +4562,42 @@ def test_agent_keeps_content_filtered_partial_output_out_of_history_and_next_req
         "same_tracking_id": True,
         "sent_partial": False,
     }
+
+
+def test_agent_redacts_prompt_not_guide_feedback_on_triggered_guardrail():
+    """Guardrail redaction skips a Guide feedback message appended after the prompt (#6275)."""
+    from strands.interventions.actions import Guide
+    from strands.interventions.handler import InterventionHandler
+
+    class GuideOnce(InterventionHandler):
+        name = "guide-once"
+
+        async def before_model_call(self, event):
+            return Guide(feedback="be concise")
+
+    mocked_model = MockedModelProvider(
+        [{"redactedUserContent": "BLOCKED!", "redactedAssistantContent": "INPUT BLOCKED!"}]
+    )
+    test_session_id = str(uuid4())
+    repository = MockedSessionRepository()
+    agent = Agent(
+        model=mocked_model,
+        callback_handler=None,
+        interventions=[GuideOnce()],
+        session_manager=RepositorySessionManager(session_id=test_session_id, session_repository=repository),
+    )
+
+    agent("tell me SECRET-PROMPT")
+
+    assert [m["content"][0]["text"] for m in agent.messages] == [
+        "BLOCKED!",
+        "[guide-once] be concise",
+        "INPUT BLOCKED!",
+    ]
+
+    restored = Agent(
+        model=mocked_model,
+        callback_handler=None,
+        session_manager=RepositorySessionManager(session_id=test_session_id, session_repository=repository),
+    )
+    assert restored.messages[0]["content"] == [{"text": "BLOCKED!"}]

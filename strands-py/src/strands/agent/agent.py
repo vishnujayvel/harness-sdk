@@ -2372,8 +2372,16 @@ class Agent(AgentBase, LocalAgent):
         Args:
             redact_message: redact message to be replaced
         """
-        # Session managers and hooks may append other messages after the user turn.
-        last_user_message = next((message for message in reversed(self.messages) if message["role"] == "user"), None)
+        # Session managers and hooks may append other messages after the user turn, and Guide feedback
+        # from an intervention handler is a user-role message the caller did not send.
+        last_user_message = next(
+            (
+                message
+                for message in reversed(self.messages)
+                if message["role"] == "user" and not self._intervention_registry.is_feedback_message(message)
+            ),
+            None,
+        )
         if last_user_message is None:
             logger.warning("no user message found to redact | guardrail redaction skipped")
             return
