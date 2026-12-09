@@ -25,8 +25,11 @@ pub struct DirectToolCallOptions {
 ///
 /// The name resolves like the model's tool names: an exact match, then `_` for `-`, then
 /// case-insensitively. A recorded call appends the tool use, its result and
-/// `agent.tool.<name> was called.` to history and fires `MessageAddedEvent` for each. Direct
-/// calls run the tool alone: no tool hooks fire, and an interrupt becomes an error result.
+/// `agent.tool.<name> was called.` to history and fires `MessageAddedEvent` for each. When the
+/// history is empty or ends with an assistant message, the call first appends the user message
+/// `agent.tool.<name> direct tool call.`, so roles still alternate and the history starts with a
+/// user turn, which providers such as Amazon Nova require. Direct calls run the tool alone: no
+/// tool hooks fire, and an interrupt becomes an error result.
 ///
 /// ```
 /// use serde_json::json;
@@ -41,7 +44,7 @@ pub struct DirectToolCallOptions {
 /// let mut agent = Agent::builder().model(MockModel::new()).tools([add]).printer(false).build()?;
 /// let result = agent.tool("add").invoke(json!({"a": 5, "b": 3})).await?;
 /// assert_eq!(serde_json::to_value(&result.content)?, json!([{"text": "8"}]));
-/// assert_eq!(agent.messages().len(), 3);
+/// assert_eq!(agent.messages().len(), 4);
 /// # Ok::<(), strands::Error>(())
 /// # }).unwrap();
 /// ```
@@ -149,7 +152,7 @@ impl Agent {
             tool_use.tool_use_id.clone(),
             tool_use.input.clone(),
         );
-        let messages = VecDeque::from([
+        let mut messages = VecDeque::from([
             Message::new(Role::Assistant, vec![ContentBlock::ToolUse(block)]),
             Message::new(Role::User, vec![ContentBlock::ToolResult(result.clone())]),
             Message::new(
@@ -158,6 +161,18 @@ impl Agent {
             ),
         ]);
         self.run_pending_cleanup().await;
+        // Providers such as Amazon Nova reject a history that starts with an assistant message
+        // or has two in a row, so the call opens with a user turn unless the history already
+        // ends with one.
+        if self.local.messages().last().is_none_or(|last| last.role != Role::User) {
+            messages.push_front(Message::new(
+                Role::User,
+                vec![ContentBlock::text(format!(
+                    "agent.tool.{} direct tool call.",
+                    tool_use.name
+                ))],
+            ));
+        }
         self.local.messages_mut().extend(messages.iter().cloned());
         self.pending_cleanup = Some(PendingCleanup {
             messages,

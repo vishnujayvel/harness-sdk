@@ -138,12 +138,13 @@ async fn records_tool_call_in_message_history_by_default() {
     agent.tool("calculator").invoke(json!({"a": 5, "b": 3})).await.unwrap();
 
     let messages = agent.messages();
-    assert_eq!(messages.len(), 3);
-    let tool_use_id = &tool_use_of(&messages[0]).tool_use_id;
+    assert_eq!(messages.len(), 4);
+    let tool_use_id = &tool_use_of(&messages[1]).tool_use_id;
     assert!(tool_use_id.starts_with("tooluse_"), "{tool_use_id}");
     assert_eq!(
         messages.iter().map(message_json).collect::<Vec<_>>(),
         vec![
+            json!({"role": "user", "content": [{"text": "agent.tool.calculator direct tool call."}]}),
             json!({"role": "assistant", "content": [
                 {"toolUse": {"name": "calculator", "toolUseId": tool_use_id, "input": {"a": 5, "b": 3}}}
             ]}),
@@ -179,7 +180,7 @@ async fn records_when_explicitly_set_to_true_per_call() {
         .invoke_with(json!({"a": 5, "b": 3}), options)
         .await
         .unwrap();
-    assert_eq!(agent.messages().len(), 3);
+    assert_eq!(agent.messages().len(), 4);
 }
 
 /// A tool whose spec allows only `allowed`.
@@ -220,9 +221,72 @@ async fn records_full_input_without_filtering() {
         .await
         .unwrap();
     assert_eq!(
-        tool_use_of(&agent.messages()[0]).input,
+        tool_use_of(&agent.messages()[1]).input,
         json!({"allowed": "yes", "extra": "also-recorded"})
     );
+}
+
+fn roles(agent: &Agent) -> Vec<Role> {
+    agent.messages().iter().map(|message| message.role).collect()
+}
+
+/// Providers such as Amazon Nova on Bedrock reject a conversation that starts with an assistant
+/// message, so a call recorded on a new agent must leave a history the next invoke can send (#6808).
+#[tokio::test]
+async fn leaves_a_history_that_starts_with_a_user_message_when_recorded_on_a_new_agent() {
+    let model = MockModel::new().with_turn("OK");
+    let mut agent = Agent::builder()
+        .model(model.clone())
+        .tools([fixed("calculator", "8")])
+        .printer(false)
+        .build()
+        .unwrap();
+    agent.tool("calculator").invoke(json!({"a": 5, "b": 3})).await.unwrap();
+    agent.invoke("Say OK.").await.unwrap();
+
+    let sent = &model.requests()[0].messages;
+    assert_eq!(sent[0].role, Role::User);
+    assert_eq!(sent[0].text(), "agent.tool.calculator direct tool call.");
+    assert!(sent.windows(2).all(|pair| pair[0].role != pair[1].role), "{sent:?}");
+}
+
+#[tokio::test]
+async fn opens_with_a_user_message_when_recorded_after_an_invocation() {
+    let mut agent = agent_with(vec![fixed("calculator", "8")]);
+    agent.invoke("Hi").await.unwrap();
+    agent.tool("calculator").invoke(json!({"a": 5, "b": 3})).await.unwrap();
+
+    assert_eq!(
+        roles(&agent),
+        [
+            Role::User,
+            Role::Assistant,
+            Role::User,
+            Role::Assistant,
+            Role::User,
+            Role::Assistant
+        ]
+    );
+    assert_eq!(agent.messages()[2].text(), "agent.tool.calculator direct tool call.");
+}
+
+#[tokio::test]
+async fn adds_no_second_user_message_when_the_history_ends_with_a_user_message() {
+    let mut agent = Agent::builder()
+        .model(MockModel::new())
+        .tools([fixed("calculator", "8")])
+        .messages(vec![Message::user("Add 5 and 3")])
+        .printer(false)
+        .build()
+        .unwrap();
+    agent.tool("calculator").invoke(json!({"a": 5, "b": 3})).await.unwrap();
+
+    assert_eq!(
+        roles(&agent),
+        [Role::User, Role::Assistant, Role::User, Role::Assistant]
+    );
+    assert_eq!(agent.messages()[0].text(), "Add 5 and 3");
+    assert!(matches!(agent.messages()[1].content[0], ContentBlock::ToolUse(_)));
 }
 
 /// `agent.tool` takes `&mut Agent`, so it cannot run while the agent is invoking; during an
@@ -301,9 +365,9 @@ async fn generates_unique_tool_use_ids_using_crypto_random_uuid() {
     agent.tool("id_tool").invoke(json!({})).await.unwrap();
 
     let messages = agent.messages();
-    assert_eq!(messages.len(), 6);
-    let first = &tool_use_of(&messages[0]).tool_use_id;
-    let second = &tool_use_of(&messages[3]).tool_use_id;
+    assert_eq!(messages.len(), 8);
+    let first = &tool_use_of(&messages[1]).tool_use_id;
+    let second = &tool_use_of(&messages[5]).tool_use_id;
     assert!(first.starts_with("tooluse_"));
     assert!(second.starts_with("tooluse_"));
     assert_ne!(first, second);
@@ -439,16 +503,17 @@ async fn fires_message_added_event_for_each_message_recorded_during_direct_tool_
     agent.tool("calculator").invoke(json!({"a": 5, "b": 3})).await.unwrap();
 
     let fired = fired.lock().unwrap();
-    assert_eq!(fired.len(), 3);
+    assert_eq!(fired.len(), 4);
     assert_eq!(*fired, agent.messages());
-    assert_eq!(fired[0].role, Role::Assistant);
+    assert_eq!(fired[0].text(), "agent.tool.calculator direct tool call.");
+    assert_eq!(fired[1].role, Role::Assistant);
     assert_eq!(
-        message_json(&fired[1]),
+        message_json(&fired[2]),
         json!({"role": "user", "content": [
             {"toolResult": {"toolUseId": "test-id", "status": "success", "content": [{"text": "8"}]}}
         ]})
     );
-    assert_eq!(fired[2].text(), "agent.tool.calculator was called.");
+    assert_eq!(fired[3].text(), "agent.tool.calculator was called.");
 }
 
 #[tokio::test]
