@@ -199,6 +199,11 @@ describe('ToolCaller', () => {
       expect(agent.messages).toEqual([
         new Message({
           trackingId: anyTrackingId,
+          role: 'user',
+          content: [new TextBlock('agent.tool.calculator direct tool call.')],
+        }),
+        new Message({
+          trackingId: anyTrackingId,
           role: 'assistant',
           content: [
             new ToolUseBlock({
@@ -260,7 +265,7 @@ describe('ToolCaller', () => {
 
       await agent.tool.calculator!.invoke({ a: 5, b: 3 }, { recordDirectToolCall: true })
 
-      expect(agent.messages).toHaveLength(3)
+      expect(agent.messages).toHaveLength(4)
     })
 
     it('records full input without filtering', async () => {
@@ -291,9 +296,99 @@ describe('ToolCaller', () => {
       await agent.tool.my_tool!.invoke({ allowed: 'yes', extra: 'also-recorded' })
 
       // Input is recorded as-is — no filtering
-      const recToolUseBlock = agent.messages[0]!.content[0] as ToolUseBlock
+      const recToolUseBlock = agent.messages[1]!.content[0] as ToolUseBlock
       expect(recToolUseBlock).toBeInstanceOf(ToolUseBlock)
       expect(recToolUseBlock.input).toStrictEqual({ allowed: 'yes', extra: 'also-recorded' })
+    })
+
+    const calculator = (): ReturnType<typeof createMockTool> =>
+      createMockTool(
+        'calculator',
+        () =>
+          new ToolResultBlock({
+            toolUseId: 'test-id',
+            status: 'success',
+            content: [new TextBlock('8')],
+          })
+      )
+    const directCallMessages = (leadingUserMessage: boolean): Message[] => [
+      ...(leadingUserMessage
+        ? [
+            new Message({
+              trackingId: anyTrackingId,
+              role: 'user',
+              content: [new TextBlock('agent.tool.calculator direct tool call.')],
+            }),
+          ]
+        : []),
+      new Message({
+        trackingId: anyTrackingId,
+        role: 'assistant',
+        content: [
+          new ToolUseBlock({
+            toolUseId: expect.stringMatching(/^tooluse_/) as unknown as string,
+            name: 'calculator',
+            input: { a: 5, b: 3 },
+          }),
+        ],
+      }),
+      new Message({
+        trackingId: anyTrackingId,
+        role: 'user',
+        content: [new ToolResultBlock({ toolUseId: 'test-id', status: 'success', content: [new TextBlock('8')] })],
+      }),
+      new Message({
+        trackingId: anyTrackingId,
+        role: 'assistant',
+        content: [new TextBlock('agent.tool.calculator was called.')],
+      }),
+    ]
+
+    // Providers such as Amazon Nova on Bedrock reject a conversation that starts with an
+    // assistant message, so a call recorded on a new agent must leave a history the next
+    // invocation can send (#6808).
+    it('leaves a history that starts with a user message when recorded on a new agent', async () => {
+      const model = new MockMessageModel().addTurn({ type: 'textBlock', text: 'OK' })
+      const agent = new Agent({ model, tools: [calculator()] })
+
+      await agent.tool.calculator!.invoke({ a: 5, b: 3 })
+      await agent.invoke('Say OK.')
+
+      expect(agent.messages).toEqual([
+        ...directCallMessages(true),
+        new Message({ trackingId: anyTrackingId, role: 'user', content: [new TextBlock('Say OK.')] }),
+        new Message({ trackingId: anyTrackingId, role: 'assistant', content: [new TextBlock('OK')] }),
+      ])
+    })
+
+    it('opens with a user message when recorded after an invocation', async () => {
+      const model = new MockMessageModel().addTurn({ type: 'textBlock', text: 'Hello' })
+      const agent = new Agent({ model, tools: [calculator()] })
+
+      await agent.invoke('Hi')
+      await agent.tool.calculator!.invoke({ a: 5, b: 3 })
+
+      expect(agent.messages).toEqual([
+        new Message({ trackingId: anyTrackingId, role: 'user', content: [new TextBlock('Hi')] }),
+        new Message({ trackingId: anyTrackingId, role: 'assistant', content: [new TextBlock('Hello')] }),
+        ...directCallMessages(true),
+      ])
+    })
+
+    it('adds no second user message when the history ends with a user message', async () => {
+      const model = new MockMessageModel()
+      const agent = new Agent({
+        model,
+        tools: [calculator()],
+        messages: [new Message({ role: 'user', content: [new TextBlock('Add 5 and 3')] })],
+      })
+
+      await agent.tool.calculator!.invoke({ a: 5, b: 3 })
+
+      expect(agent.messages).toEqual([
+        new Message({ trackingId: anyTrackingId, role: 'user', content: [new TextBlock('Add 5 and 3')] }),
+        ...directCallMessages(false),
+      ])
     })
   })
 
@@ -412,12 +507,13 @@ describe('ToolCaller', () => {
       await agent.tool.id_tool!.invoke()
       await agent.tool.id_tool!.invoke()
 
-      // Each call records 3 messages: [0]=assistant(toolUse), [1]=user(toolResult), [2]=assistant(ack)
-      // Second call: [3]=assistant(toolUse), [4]=user(toolResult), [5]=assistant(ack)
-      expect(agent.messages).toHaveLength(6)
+      // Each call records 4 messages: [0]=user(direct call), [1]=assistant(toolUse), [2]=user(toolResult),
+      // [3]=assistant(ack). Second call: [4]=user(direct call), [5]=assistant(toolUse), [6]=user(toolResult),
+      // [7]=assistant(ack)
+      expect(agent.messages).toHaveLength(8)
 
-      const toolUse1 = agent.messages[0]!.content[0] as ToolUseBlock
-      const toolUse2 = agent.messages[3]!.content[0] as ToolUseBlock
+      const toolUse1 = agent.messages[1]!.content[0] as ToolUseBlock
+      const toolUse2 = agent.messages[5]!.content[0] as ToolUseBlock
 
       // Verify both are ToolUseBlocks at the correct indices
       expect(toolUse1).toBeInstanceOf(ToolUseBlock)
@@ -587,10 +683,17 @@ describe('MessageAddedEvent hooks', () => {
 
     await agent.tool.calculator!.invoke({ a: 5, b: 3 })
 
-    // Should fire 3 MessageAddedEvents (one per recorded message).
+    // Should fire 4 MessageAddedEvents (one per recorded message).
     // Use full-object assertions per TESTING.md.
-    expect(firedEvents).toHaveLength(3)
+    expect(firedEvents).toHaveLength(4)
     expect(firedEvents[0]!.message).toEqual(
+      new Message({
+        trackingId: anyTrackingId,
+        role: 'user',
+        content: [new TextBlock('agent.tool.calculator direct tool call.')],
+      })
+    )
+    expect(firedEvents[1]!.message).toEqual(
       new Message({
         trackingId: anyTrackingId,
         role: 'assistant',
@@ -603,7 +706,7 @@ describe('MessageAddedEvent hooks', () => {
         ],
       })
     )
-    expect(firedEvents[1]!.message).toEqual(
+    expect(firedEvents[2]!.message).toEqual(
       new Message({
         trackingId: anyTrackingId,
         role: 'user',
@@ -616,7 +719,7 @@ describe('MessageAddedEvent hooks', () => {
         ],
       })
     )
-    expect(firedEvents[2]!.message).toEqual(
+    expect(firedEvents[3]!.message).toEqual(
       new Message({
         trackingId: anyTrackingId,
         role: 'assistant',

@@ -263,10 +263,13 @@ export class ToolCaller {
   /**
    * Records a tool execution in the agent's message history and fires MessageAddedEvent hooks.
    *
-   * Creates a sequence of 3 messages that represent the tool execution:
-   * 1. An assistant message with the ToolUseBlock (what was called and with what input)
-   * 2. A user message with the ToolResultBlock (tool output)
-   * 3. An assistant message acknowledging the result
+   * Creates a sequence of messages that represent the tool execution:
+   * 1. When the history is empty or ends with an assistant message, a user message
+   *    `agent.tool.<name> direct tool call.`, so roles still alternate and the history starts
+   *    with a user turn, which providers such as Amazon Nova require
+   * 2. An assistant message with the ToolUseBlock (what was called and with what input)
+   * 3. A user message with the ToolResultBlock (tool output)
+   * 4. An assistant message acknowledging the result
    *
    * Each message fires a {@link MessageAddedEvent} so that hooks registered via
    * `agent.addHook(MessageAddedEvent, ...)` are notified of direct tool call messages.
@@ -285,9 +288,18 @@ export class ToolCaller {
       content: [new TextBlock(`agent.tool.${toolUse.name} was called.`)],
     })
 
+    // Providers such as Amazon Nova reject a history that starts with an assistant message or
+    // has two in a row, so the call opens with a user turn unless the history already ends with one.
+    const needsUserTurn = this._agent.messages.at(-1)?.role !== 'user'
+
     // Append messages and fire MessageAddedEvent hooks for each, using the
     // helper provided by Agent. This keeps message mutation encapsulated in
-    // the agent — ToolCaller never touches `agent.messages` directly.
+    // the agent — ToolCaller never mutates `agent.messages` directly.
+    if (needsUserTurn) {
+      await this._appendMessage(
+        new Message({ role: 'user', content: [new TextBlock(`agent.tool.${toolUse.name} direct tool call.`)] })
+      )
+    }
     await this._appendMessage(toolUseMsg)
     await this._appendMessage(toolResultMsg)
     await this._appendMessage(assistantMsg)
