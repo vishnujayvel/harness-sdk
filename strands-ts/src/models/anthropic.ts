@@ -792,7 +792,13 @@ export class AnthropicModel extends Model<AnthropicModelConfig> {
 
     const err = unknownError as Error & { status?: number; type?: string }
     // Bedrock sends a throttle that arrives mid-stream as an exception frame, which has no status.
-    if (err.status === 429 || BEDROCK_THROTTLING_EVENTS.includes(err.type ?? '')) {
+    // Anthropic reports an overloaded API as HTTP 529, or as an overloaded_error event mid-stream.
+    if (
+      err.status === 429 ||
+      err.status === 529 ||
+      err.type === 'overloaded_error' ||
+      BEDROCK_THROTTLING_EVENTS.includes(err.type ?? '')
+    ) {
       const message = error.message ?? 'Request was throttled by the model provider'
       logger.debug(`throttled | error_message=<${message}>`)
       return new ModelThrottledError(message, { cause: err })
