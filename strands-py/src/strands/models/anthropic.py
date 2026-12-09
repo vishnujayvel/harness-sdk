@@ -1433,8 +1433,9 @@ class AnthropicModel(Model):
             message = str(error)
             body = getattr(error, "body", None)
             error_type = ((body.get("error") or {}) if isinstance(body, dict) else {}).get("type")
+            # Anthropic reports an overloaded API as HTTP 529, or as an overloaded_error event mid-stream.
             throttled = (
-                error_type in _BEDROCK_THROTTLING_EVENTS
+                error_type in _BEDROCK_THROTTLING_EVENTS or error_type == "overloaded_error" or error.status_code == 529
                 if isinstance(error, anthropic.APIStatusError)
                 else any(name in message for name in _BEDROCK_THROTTLING_EVENTS)
             )
