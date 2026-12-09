@@ -172,6 +172,10 @@ If you encounter the error `ModuleNotFoundError: No module named 'anthropic'`, t
 ### Import Errors
 
 If you encounter import errors for `@anthropic-ai/sdk`, ensure the package is installed: `npm install @anthropic-ai/sdk`.
+
+### Rate-limited and overloaded requests
+
+A rate limit (HTTP 429) or an overloaded API (HTTP 529, or an `overloaded_error` event mid-stream) raises `ModelThrottledError`, which the agent's retry strategy retries. An HTTP error is first retried by the Anthropic client, up to its `maxRetries`.
 </Tab>
 <Tab label="Rust">
 

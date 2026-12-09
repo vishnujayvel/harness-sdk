@@ -700,16 +700,23 @@ describe('AnthropicModel', () => {
     })
 
     it.each([
-      ['HTTP 529', Object.assign(new Error('Overloaded'), { status: 529 })],
+      ['HTTP 529', () => new Anthropic.InternalServerError(529, undefined, 'Overloaded', new Headers())],
       [
         'a mid-stream overloaded_error',
-        // The SDK raises an `error` stream event as an APIError with no status and the body's error type.
-        Object.assign(new Error('Overloaded'), { type: 'overloaded_error' }),
+        // The SDK raises a mid-stream `error` event as an APIError with no status.
+        () =>
+          new Anthropic.APIError(
+            undefined,
+            { type: 'error', error: { type: 'overloaded_error', message: 'Overloaded' } },
+            undefined,
+            new Headers(),
+            'overloaded_error'
+          ),
       ],
-    ])('maps an Anthropic overloaded response (%s) to ModelThrottledError', async (_label, overloadedError) => {
-      // eslint-disable-next-line require-yield
+    ])('maps an Anthropic overloaded response (%s) to ModelThrottledError', async (_label, makeError) => {
       const mockClient = createMockClient(async function* () {
-        throw overloadedError
+        yield { type: 'ping' }
+        throw makeError()
       })
       const provider = new AnthropicModel({ client: mockClient })
       const messages = [new Message({ role: 'user', content: [new TextBlock('Hi')] })]
