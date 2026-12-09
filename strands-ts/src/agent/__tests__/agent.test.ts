@@ -50,6 +50,8 @@ import { anyTrackingId } from '../../__fixtures__/message-helpers.js'
 import type { StreamOptions } from '../../index.js'
 import type { ModelStreamEvent } from '../../models/streaming.js'
 import { InMemoryStorage } from '../../storage/in-memory-storage.js'
+import { InterventionHandler } from '../../interventions/handler.js'
+import { guide, proceed, type Guide, type Proceed } from '../../interventions/actions.js'
 
 describe('Agent', () => {
   describe('stream', () => {
@@ -2484,6 +2486,77 @@ describe('Agent._redactLastUserMessage', () => {
       contextMessage,
       new Message({ role: 'assistant', content: [new TextBlock('INPUT BLOCKED!')], trackingId: anyTrackingId }),
     ])
+  })
+
+  describe('when an intervention handler appends Guide feedback after the prompt', () => {
+    const blockedTurn = async function* (): AsyncGenerator<ModelStreamEvent> {
+      yield { type: 'modelMessageStartEvent', role: 'assistant' }
+      yield { type: 'modelContentBlockStartEvent' }
+      yield { type: 'modelContentBlockDeltaEvent', delta: { type: 'textDelta', text: 'INPUT BLOCKED!' } }
+      yield { type: 'modelContentBlockStopEvent' }
+      yield { type: 'modelMessageStopEvent', stopReason: 'guardrailIntervened' }
+      yield { type: 'modelRedactionEvent', inputRedaction: { replaceContent: redactMessage } }
+    }
+
+    class GuideOnce extends InterventionHandler {
+      readonly name = 'guide-once'
+      private _guided = false
+      protected _guideOnce(): Proceed | Guide {
+        if (this._guided) return proceed()
+        this._guided = true
+        return guide('be concise')
+      }
+    }
+
+    class GuideBeforeModelCall extends GuideOnce {
+      override beforeModelCall(): Proceed | Guide {
+        return this._guideOnce()
+      }
+    }
+
+    class GuideAfterModelCall extends GuideOnce {
+      override afterModelCall(): Proceed | Guide {
+        return this._guideOnce()
+      }
+    }
+
+    const texts = (messages: Message[]): string[] =>
+      messages.flatMap((m) =>
+        m.content.map((b) => (b.type === 'toolResultBlock' ? (b.content[0] as TextBlock).text : (b as TextBlock).text))
+      )
+
+    it('redacts the prompt, not feedback from beforeModelCall', async () => {
+      const model = new TestModelProvider(blockedTurn)
+      const agent = new Agent({ model, printer: false, interventions: [new GuideBeforeModelCall()] })
+
+      await agent.invoke('tell me SECRET-PROMPT')
+
+      expect(texts(agent.messages)).toEqual([redactMessage, '[guide-once] be concise', 'INPUT BLOCKED!'])
+    })
+
+    it('redacts the prompt, not feedback from afterModelCall', async () => {
+      let call = 0
+      const model = new TestModelProvider(async function* () {
+        call++
+        if (call === 1) {
+          yield { type: 'modelMessageStartEvent', role: 'assistant' }
+          yield { type: 'modelContentBlockStartEvent' }
+          yield { type: 'modelContentBlockDeltaEvent', delta: { type: 'textDelta', text: 'first draft' } }
+          yield { type: 'modelContentBlockStopEvent' }
+          yield { type: 'modelMessageStopEvent', stopReason: 'endTurn' }
+          return
+        }
+        yield* blockedTurn()
+      })
+      const agent = new Agent({ model, printer: false, interventions: [new GuideAfterModelCall()] })
+
+      await agent.invoke('tell me SECRET-PROMPT')
+
+      const result = texts(agent.messages)
+      expect(result[0]).toBe(redactMessage)
+      expect(result).toContain('[guide-once] be concise')
+      expect(result).not.toContain('tell me SECRET-PROMPT')
+    })
   })
 
   it('handles empty messages array gracefully', async () => {

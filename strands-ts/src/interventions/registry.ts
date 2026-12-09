@@ -29,6 +29,8 @@ type LifecycleMethod = 'beforeInvocation' | 'beforeToolCall' | 'afterToolCall' |
  */
 export class InterventionRegistry {
   private readonly _handlers: InterventionHandler[]
+  // Guide feedback messages this registry appended. Held weakly, so dropped messages are not retained.
+  private readonly _feedbackMessages = new WeakSet<Message>()
 
   constructor(handlers: InterventionHandler[], hookRegistry: HookRegistry) {
     const seen = new Set<string>()
@@ -40,6 +42,24 @@ export class InterventionRegistry {
     }
     this._handlers = handlers
     this._registerHooks(hookRegistry)
+  }
+
+  /**
+   * Whether a message is Guide feedback that this registry appended, rather than caller input.
+   * Tracked by identity, so feedback restored from a snapshot or session is not recognized.
+   *
+   * @param message - The message to check
+   * @returns True if the registry appended this message as Guide feedback
+   * @internal
+   */
+  isFeedbackMessage(message: Message): boolean {
+    return this._feedbackMessages.has(message)
+  }
+
+  private _appendFeedback(messages: Message[], feedback: string): void {
+    const message = new Message({ role: 'user', content: [new TextBlock(feedback)] })
+    this._feedbackMessages.add(message)
+    messages.push(message)
   }
 
   /** Registered handlers in registration order. */
@@ -161,7 +181,7 @@ export class InterventionRegistry {
         case 'guide':
           // Direct push bypasses MessageAddedEvent and conversation manager.
           // This matches what plugins can do today via event.agent.messages.
-          event.agent.messages.push(new Message({ role: 'user', content: [new TextBlock(action.feedback)] }))
+          this._appendFeedback(event.agent.messages, action.feedback)
           return false
         case 'transform':
           action.apply(event)
@@ -184,7 +204,7 @@ export class InterventionRegistry {
           // message won't trigger context management and could push the context over
           // the limit. LocalAgent doesn't expose a message-append method that goes
           // through the hook pipeline. This matches what plugins can do today.
-          event.agent.messages.push(new Message({ role: 'user', content: [new TextBlock(action.feedback)] }))
+          this._appendFeedback(event.agent.messages, action.feedback)
           return false
         case 'transform':
           action.apply(event)
