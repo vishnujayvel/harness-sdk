@@ -1473,19 +1473,20 @@ async def test_stream_maps_a_mid_stream_bedrock_error_to_sdk_exception(
     assert raised.value.__cause__ is error
 
 
-def _overloaded_status_error():
-    response = httpx.Response(529, request=httpx.Request("POST", "https://api.anthropic.com/v1/messages"))
-    body = {"type": "error", "error": {"type": "overloaded_error", "message": "Overloaded"}}
-    return anthropic.APIStatusError("Overloaded", response=response, body=body)
-
-
-def _overloaded_mid_stream_error():
-    response = httpx.Response(200, request=httpx.Request("POST", "https://api.anthropic.com/v1/messages"))
-    body = {"type": "error", "error": {"type": "overloaded_error", "message": "Overloaded"}}
-    return anthropic.APIStatusError(str(body), response=response, body=body)
-
-
-@pytest.mark.parametrize("error", [_overloaded_status_error(), _overloaded_mid_stream_error()])
+@pytest.mark.parametrize(
+    "error",
+    [
+        pytest.param(
+            anthropic.InternalServerError(
+                "Overloaded",
+                response=httpx.Response(529, request=httpx.Request("POST", "https://api.anthropic.com/v1/messages")),
+                body=None,
+            ),
+            id="http-529",
+        ),
+        pytest.param(_mid_stream_error("overloaded_error", "Overloaded"), id="mid-stream"),
+    ],
+)
 @pytest.mark.asyncio
 async def test_stream_maps_overloaded_error_to_throttled(anthropic_client, alist, messages, error):
     anthropic_client.messages.stream.side_effect = error

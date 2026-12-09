@@ -166,6 +166,10 @@ sampling parameters.
 ### Module Not Found
 
 If you encounter the error `ModuleNotFoundError: No module named 'anthropic'`, this means you haven't installed the `anthropic` dependency in your environment. To fix, run `pip install 'strands-agents[anthropic]'`.
+
+### Rate-limited and overloaded requests
+
+A rate limit (HTTP 429) or an overloaded API (HTTP 529, or an `overloaded_error` event mid-stream) raises `ModelThrottledException`, which the agent's retry strategy retries. An HTTP error is first retried by the Anthropic client, up to its `max_retries`.
 </Tab>
 <Tab label="TypeScript">
 
