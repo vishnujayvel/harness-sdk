@@ -875,6 +875,26 @@ mod stream_event_handling {
     }
 
     #[tokio::test]
+    async fn maps_an_anthropic_overloaded_response_to_model_throttled_error() {
+        let overloaded = json!({"type": "error", "error": {"type": "overloaded_error", "message": "Overloaded"}});
+        let http_529 = HttpError::status(529, None, "", crate::models::http::ErrorPayload::Body);
+        let mid_stream = HttpError::event(&overloaded.to_string());
+        for (label, error) in [("HTTP 529", http_529), ("mid-stream overloaded_error", mid_stream)] {
+            let error = std::sync::Mutex::new(Some(error));
+            let client = MockClient::new(move |_| {
+                vec![
+                    Ok(json!({"type": "ping"})),
+                    Err(error.lock().unwrap().take().expect("one request")),
+                ]
+            });
+            let error = collect(&model(&client, AnthropicModelConfig::default()), hi())
+                .await
+                .unwrap_err();
+            assert!(matches!(error, Error::ModelThrottled(_)), "{label}: {error:?}");
+        }
+    }
+
+    #[tokio::test]
     async fn maps_a_mid_stream_bedrock_type_to_model_throttled_error() {
         for kind in ["throttlingException", "serviceUnavailableException"] {
             let frame = json!({"type": kind, "message": "Too many tokens"}).to_string();
