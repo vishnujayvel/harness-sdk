@@ -116,7 +116,9 @@ class Tracer:
     per-message events are always emitted as events. The default (token absent, non-Langfuse) emits span
     events for backward compatibility. Independent of this token, tool spans under the latest
     conventions additionally record `gen_ai.tool.call.arguments` and `gen_ai.tool.call.result` as
-    span attributes per the execute_tool span convention.
+    span attributes per the execute_tool span convention, and memory search spans follow the
+    `search_memory` convention, recording their query and results in the `gen_ai.memory.query.text`
+    and `gen_ai.memory.records` span attributes instead of the "memory.query"/"memory.results" events.
 
     Span attribute redaction is opt-in via the `gen_ai_unredacted_attributes=<list>` token in the same
     environment variable. The list uses `;` as a separator and supports trailing-`*` glob patterns.
@@ -129,7 +131,8 @@ class Tracer:
     and tool inputs/results being fed into the model), `gen_ai.output.messages` (agent/model responses
     and tool call responses), `gen_ai.system_instructions` (system prompts), and, on execute_tool
     spans under the latest conventions, `gen_ai.tool.call.arguments` and `gen_ai.tool.call.result`
-    (tool inputs/outputs).
+    (tool inputs/outputs), and, on memory search spans under the latest conventions,
+    `gen_ai.memory.query.text` and `gen_ai.memory.records` (search query and retrieved records).
     """
 
     def __init__(self) -> None:
@@ -214,10 +217,10 @@ class Tracer:
         Args:
             attribute_name: The canonical semantic attribute name used for policy lookup
                 (`gen_ai.input.messages`, `gen_ai.output.messages`, `gen_ai.system_instructions`,
-                `gen_ai.tool.call.arguments`, or `gen_ai.tool.call.result`). This may differ
-                from the physical event field key emitted under legacy conventions (which uses
-                `content`/`message`), but the canonical name is always used so that allowlist
-                entries are independent of the convention in use.
+                `gen_ai.tool.call.arguments`, `gen_ai.tool.call.result`, `gen_ai.memory.query.text`,
+                or `gen_ai.memory.records`). This may differ from the physical event field key
+                emitted under legacy conventions (which uses `content`/`message`), but the canonical
+                name is always used so that allowlist entries are independent of the convention in use.
             value: The serialized attribute value to potentially redact.
 
         Returns:
@@ -1021,9 +1024,9 @@ class Tracer:
 
         Args:
             operation_name: The ``gen_ai.operation.name`` value for this span. Memory
-                operations use a ``memory.*`` namespace (``memory.search`` etc.) rather
-                than a standard GenAI operation, since they are SDK-internal and have no
-                OpenTelemetry GenAI equivalent.
+                operations use a ``memory.*`` namespace (``memory.search`` etc.), except a
+                search under the latest conventions, which uses the GenAI ``search_memory``
+                operation.
             memory_attributes: Attributes specific to this memory operation.
             custom_trace_attributes: Optional caller-supplied trace attributes.
             extra_kwargs: Optional forwarded kwargs; only scalar values (str/int/float/bool)
@@ -1056,6 +1059,13 @@ class Tracer:
         tool spans record their inputs. Memory payloads may contain user PII; suppress
         span content at the exporter or processor when that is a concern.
 
+        Under the latest GenAI conventions the span follows the ``search_memory`` memory
+        span convention instead: it is named ``search_memory``, records the query in the
+        ``gen_ai.memory.query.text`` attribute (subject to the redaction policy) rather than
+        an event, and sets ``gen_ai.memory.store.id`` (the Strands store name) when exactly one
+        store is searched. The span is INTERNAL because it covers the manager's logical search
+        across all targeted stores, not a single call to one backend.
+
         Args:
             query: The search query.
             store_names: Names of the stores being searched.
@@ -1073,14 +1083,25 @@ class Tracer:
         }
         if max_search_results is not None:
             memory_attributes["memory.max_search_results"] = max_search_results
+
+        if not self.use_latest_genai_conventions:
+            attributes = self._build_memory_span_attributes(
+                "memory.search", memory_attributes, custom_trace_attributes, kwargs
+            )
+            span = self._start_span("memory.search", parent_span, attributes=attributes)
+            self._add_event(span, "memory.query", {"content": query}, to_span_attributes=self._span_attributes_only)
+            return span
+
+        unique_store_names = set(store_names)
+        if len(unique_store_names) == 1:
+            memory_attributes["gen_ai.memory.store.id"] = unique_store_names.pop()
+        memory_attributes["gen_ai.memory.query.text"] = self._redact("gen_ai.memory.query.text", query)
         attributes = self._build_memory_span_attributes(
-            "memory.search", memory_attributes, custom_trace_attributes, kwargs
+            "search_memory", memory_attributes, custom_trace_attributes, kwargs
         )
-
-        span = self._start_span("memory.search", parent_span, attributes=attributes)
-        self._add_event(span, "memory.query", {"content": query}, to_span_attributes=self._span_attributes_only)
-
-        return span
+        return self._start_span(
+            "search_memory", parent_span, attributes=attributes, span_kind=trace_api.SpanKind.INTERNAL
+        )
 
     def end_memory_search_span(
         self,
@@ -1090,6 +1111,12 @@ class Tracer:
         error: Exception | None = None,
     ) -> None:
         """End a memory search span with results.
+
+        Under the latest GenAI conventions a successful search records
+        ``gen_ai.memory.record.count`` and the entries in the ``gen_ai.memory.records``
+        attribute (subject to the redaction policy) instead of the ``memory.results`` event.
+        Each record carries ``content`` plus ``store_name`` and ``metadata`` when set; the spec's ``id`` and
+        ``score`` fields are absent because ``MemoryEntry`` does not carry them.
 
         Args:
             span: The span to end.
@@ -1106,26 +1133,25 @@ class Tracer:
             "memory.store.failure_count": store_failure_count,
         }
 
-        if error is None:
-            self._add_event(
-                span,
-                "memory.results",
-                {
-                    "content": serialize(
-                        [
-                            {
-                                "content": entry.content,
-                                "store_name": entry.store_name,
-                                "metadata": entry.metadata,
-                            }
-                            for entry in results
-                        ]
-                    )
-                },
-                to_span_attributes=self._span_attributes_only,
-            )
+        if error is not None:
+            self._end_span(span, attributes, error)
+            return
 
-        self._end_span(span, attributes, error)
+        records = [
+            {"content": entry.content, "store_name": entry.store_name, "metadata": entry.metadata} for entry in results
+        ]
+        if not self.use_latest_genai_conventions:
+            self._add_event(
+                span, "memory.results", {"content": serialize(records)}, to_span_attributes=self._span_attributes_only
+            )
+            self._end_span(span, attributes)
+            return
+
+        # The spec's MemoryRecord types metadata as an object, so omit it rather than emit null.
+        spec_records = [{key: value for key, value in record.items() if value is not None} for record in records]
+        attributes["gen_ai.memory.record.count"] = len(results)
+        attributes["gen_ai.memory.records"] = self._redact("gen_ai.memory.records", serialize(spec_records))
+        self._end_span(span, attributes)
 
     def start_memory_add_span(
         self,

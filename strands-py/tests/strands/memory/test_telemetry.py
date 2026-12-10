@@ -1,9 +1,10 @@
 """Tests for OpenTelemetry tracing of the memory subsystem.
 
 These cover the span lifecycle wired into ``MemoryManager.search`` / ``add`` /
-``_provide_memory_context`` and ``ExtractionCoordinator._extract``. Each test
-patches ``get_tracer`` at the call site so it can assert which span methods fire
-(start/end, error vs OK) without a live exporter.
+``_provide_memory_context`` and ``ExtractionCoordinator._extract``. Most tests
+patch ``get_tracer`` at the call site to assert which span methods fire (start/end,
+error vs OK); one exports a real span through an in-memory exporter to check the
+latest-conventions attributes.
 """
 
 from __future__ import annotations
@@ -13,6 +14,10 @@ from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from opentelemetry.sdk.trace import TracerProvider
+from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+from opentelemetry.trace import SpanKind, StatusCode
 
 from strands.memory import AggregateMemoryError
 from strands.memory.extraction.coordinator import ExtractionCoordinator, _ExtractionBinding
@@ -21,6 +26,7 @@ from strands.memory.extraction.triggers import InvocationTrigger
 from strands.memory.extraction.types import ExtractionConfig, ExtractionResult
 from strands.memory.memory_manager import MemoryManager
 from strands.memory.types import MemoryAddOptions, MemoryEntry, MemorySearchOptions
+from strands.telemetry.tracer import Tracer
 
 pytestmark = pytest.mark.asyncio
 
@@ -361,3 +367,40 @@ async def test_schedule_captures_live_agent_span_as_link(mock_coordinator_tracer
         # And a non-recording span yields no link context.
         live_span.is_recording.return_value = False
         assert coordinator._current_span_context() is None
+
+
+async def test_search_exports_search_memory_span_under_latest_conventions(monkeypatch):
+    """Under the latest conventions search exports a search_memory span through a real SDK provider."""
+    exporter = InMemorySpanExporter()
+    provider = TracerProvider()
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    monkeypatch.setenv("OTEL_SEMCONV_STABILITY_OPT_IN", "gen_ai_latest_experimental")
+    tracer = Tracer()
+    tracer.tracer = provider.get_tracer("test")
+    store = _store("personal", entries=[MemoryEntry(content="user prefers dark mode", metadata={"score": 0.9})])
+
+    with patch("strands.memory.memory_manager.get_tracer", return_value=tracer):
+        results = await MemoryManager(stores=[store]).search("theme")
+
+    assert results == [MemoryEntry(content="user prefers dark mode", store_name="personal", metadata={"score": 0.9})]
+    (span,) = exporter.get_finished_spans()
+    tru_attributes = {name: value for name, value in span.attributes.items() if not name.startswith("gen_ai.event.")}
+    exp_attributes = {
+        "gen_ai.operation.name": "search_memory",
+        "gen_ai.provider.name": "strands-agents",
+        "memory.store.names": '["personal"]',
+        "memory.store.count": 1,
+        "gen_ai.memory.store.id": "personal",
+        "gen_ai.memory.query.text": "theme",
+        "memory.result.count": 1,
+        "memory.store.failure_count": 0,
+        "gen_ai.memory.record.count": 1,
+        "gen_ai.memory.records": (
+            '[{"content": "user prefers dark mode", "store_name": "personal", "metadata": {"score": 0.9}}]'
+        ),
+    }
+    assert span.name == "search_memory"
+    assert span.kind == SpanKind.INTERNAL
+    assert tru_attributes == exp_attributes
+    assert span.status.status_code == StatusCode.OK
+    assert not span.events

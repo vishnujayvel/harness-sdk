@@ -14,7 +14,7 @@ from opentelemetry.trace import (
 
 from strands._context_manager.placeholder import offload_placeholder
 from strands.memory.types import MemoryEntry
-from strands.telemetry.tracer import JSONEncoder, Tracer, get_tracer, serialize
+from strands.telemetry.tracer import REDACTED_VALUE, JSONEncoder, Tracer, get_tracer, serialize
 from strands.types.content import ContentBlock
 from strands.types.interrupt import InterruptResponseContent
 from strands.types.streaming import Metrics, StopReason, Usage
@@ -2422,6 +2422,169 @@ def test_end_memory_search_span_with_error(mock_span):
     mock_span.set_status.assert_called_once_with(StatusCode.ERROR, str(error))
     mock_span.record_exception.assert_called_once_with(error)
     mock_span.end.assert_called_once()
+
+
+def _latest_conventions_tracer(mock_tracer, monkeypatch, opt_in="gen_ai_latest_experimental"):
+    monkeypatch.setenv("OTEL_SEMCONV_STABILITY_OPT_IN", opt_in)
+    tracer = Tracer()
+    tracer.tracer = mock_tracer
+    return tracer
+
+
+def test_start_memory_search_span_latest_conventions(mock_tracer, monkeypatch):
+    """Under the latest conventions the span follows the search_memory memory span convention."""
+    tracer = _latest_conventions_tracer(mock_tracer, monkeypatch)
+    mock_span = mock.MagicMock()
+    mock_tracer.start_span.return_value = mock_span
+
+    tracer.start_memory_search_span("dark mode preference", ["personal"], max_search_results=5)
+
+    assert mock_tracer.start_span.call_args[1]["name"] == "search_memory"
+    assert mock_tracer.start_span.call_args[1]["kind"] == SpanKind.INTERNAL
+    mock_span.set_attributes.assert_called_once_with(
+        {
+            "gen_ai.operation.name": "search_memory",
+            "gen_ai.provider.name": "strands-agents",
+            "memory.store.names": serialize(["personal"]),
+            "memory.store.count": 1,
+            "memory.max_search_results": 5,
+            "gen_ai.memory.store.id": "personal",
+            "gen_ai.memory.query.text": "dark mode preference",
+        }
+    )
+    mock_span.add_event.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("store_names", "exp_store_id"),
+    [
+        (["personal", "team"], {}),
+        (["personal", "personal"], {"gen_ai.memory.store.id": "personal"}),
+        ([], {}),
+    ],
+)
+def test_start_memory_search_span_latest_conventions_store_id(mock_tracer, monkeypatch, store_names, exp_store_id):
+    """gen_ai.memory.store.id is set only when the search targets exactly one store."""
+    tracer = _latest_conventions_tracer(mock_tracer, monkeypatch)
+    mock_span = mock.MagicMock()
+    mock_tracer.start_span.return_value = mock_span
+
+    tracer.start_memory_search_span("q", store_names)
+
+    tru_attributes = mock_span.set_attributes.call_args[0][0]
+    exp_attributes = {
+        "gen_ai.operation.name": "search_memory",
+        "gen_ai.provider.name": "strands-agents",
+        "memory.store.names": serialize(store_names),
+        "memory.store.count": len(store_names),
+        **exp_store_id,
+        "gen_ai.memory.query.text": "q",
+    }
+    assert tru_attributes == exp_attributes
+
+
+def test_end_memory_search_span_latest_conventions(mock_tracer, monkeypatch, mock_span):
+    """Under the latest conventions results are recorded as gen_ai.memory.* span attributes, not an event."""
+    tracer = _latest_conventions_tracer(mock_tracer, monkeypatch)
+    entry = MemoryEntry(content="user prefers dark mode", store_name="personal", metadata={"score": 0.9})
+
+    tracer.end_memory_search_span(mock_span, entries=[entry], store_failure_count=1)
+
+    mock_span.add_event.assert_not_called()
+    mock_span.set_attributes.assert_called_once_with(
+        {
+            "memory.result.count": 1,
+            "memory.store.failure_count": 1,
+            "gen_ai.memory.record.count": 1,
+            "gen_ai.memory.records": serialize(
+                [{"content": "user prefers dark mode", "store_name": "personal", "metadata": {"score": 0.9}}]
+            ),
+        }
+    )
+    mock_span.set_status.assert_called_once_with(StatusCode.OK)
+    mock_span.end.assert_called_once()
+
+
+def test_end_memory_search_span_latest_conventions_with_error(mock_tracer, monkeypatch, mock_span):
+    """A failed search records error.type and no gen_ai.memory.* result attributes."""
+    tracer = _latest_conventions_tracer(mock_tracer, monkeypatch)
+    error = ValueError("store 'missing' not found")
+
+    tracer.end_memory_search_span(mock_span, error=error)
+
+    mock_span.set_attributes.assert_called_once_with({"memory.result.count": 0, "memory.store.failure_count": 0})
+    mock_span.set_attribute.assert_any_call("error.type", "ValueError")
+    mock_span.set_status.assert_called_once_with(StatusCode.ERROR, str(error))
+    mock_span.end.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    ("unredacted", "exp_query_text", "exp_records"),
+    [
+        ("", REDACTED_VALUE, REDACTED_VALUE),
+        (
+            "gen_ai.memory.*",
+            "secret query",
+            serialize([{"content": "secret", "store_name": "personal"}]),
+        ),
+    ],
+)
+def test_memory_search_span_latest_conventions_redaction(
+    mock_tracer, monkeypatch, mock_span, unredacted, exp_query_text, exp_records
+):
+    """gen_ai.memory.query.text and gen_ai.memory.records follow the redaction policy."""
+    tracer = _latest_conventions_tracer(
+        mock_tracer, monkeypatch, f"gen_ai_latest_experimental,gen_ai_unredacted_attributes={unredacted}"
+    )
+    mock_tracer.start_span.return_value = mock_span
+
+    tracer.start_memory_search_span("secret query", ["personal"])
+    tracer.end_memory_search_span(mock_span, entries=[MemoryEntry(content="secret", store_name="personal")])
+
+    tru_start_attributes = mock_span.set_attributes.call_args_list[0][0][0]
+    tru_end_attributes = mock_span.set_attributes.call_args_list[1][0][0]
+    exp_start_attributes = {
+        "gen_ai.operation.name": "search_memory",
+        "gen_ai.provider.name": "strands-agents",
+        "memory.store.names": serialize(["personal"]),
+        "memory.store.count": 1,
+        "gen_ai.memory.store.id": "personal",
+        "gen_ai.memory.query.text": exp_query_text,
+    }
+    exp_end_attributes = {
+        "memory.result.count": 1,
+        "memory.store.failure_count": 0,
+        "gen_ai.memory.record.count": 1,
+        "gen_ai.memory.records": exp_records,
+    }
+    assert tru_start_attributes == exp_start_attributes
+    assert tru_end_attributes == exp_end_attributes
+
+
+@pytest.mark.parametrize(
+    ("opt_in", "env"),
+    [
+        ("gen_ai_latest_experimental,gen_ai_span_attributes_only", {}),
+        ("gen_ai_latest_experimental", {"OTEL_EXPORTER_OTLP_ENDPOINT": "https://cloud.langfuse.com/api/public/otel"}),
+    ],
+)
+def test_memory_search_span_latest_conventions_ignores_span_attributes_only(
+    mock_tracer, monkeypatch, mock_span, opt_in, env
+):
+    """Under the latest conventions content is never written as a bare content attribute or an event."""
+    for name, value in env.items():
+        monkeypatch.setenv(name, value)
+    tracer = _latest_conventions_tracer(mock_tracer, monkeypatch, opt_in)
+    mock_tracer.start_span.return_value = mock_span
+
+    tracer.start_memory_search_span("q", ["personal"])
+    tracer.end_memory_search_span(mock_span, entries=[MemoryEntry(content="c", store_name="personal")])
+
+    mock_span.add_event.assert_not_called()
+    set_attribute_names = [call[0][0] for call in mock_span.set_attribute.call_args_list]
+    assert "content" not in set_attribute_names
+    for call in mock_span.set_attributes.call_args_list:
+        assert "content" not in call[0][0]
 
 
 def test_start_memory_add_span(mock_tracer):
