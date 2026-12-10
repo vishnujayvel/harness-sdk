@@ -327,3 +327,53 @@ async def test_concurrent_executor_cancel_keeps_finished_results_in_request_orde
         {"toolUseId": "3", "status": "success", "content": [{"text": "75F"}]},
     ]
     assert tru_results == exp_results
+
+
+def test_concurrent_executor_init_rejects_a_single_eager_tool_name():
+    with pytest.raises(TypeError):
+        ConcurrentToolExecutor(eager_tools="weather_tool")
+
+
+def test_concurrent_executor_eager_tool_names():
+    tru_names = ConcurrentToolExecutor(eager_tools=["weather_tool"])._eager_tool_names()
+    exp_names = frozenset({"weather_tool"})
+    assert tru_names == exp_names
+
+
+@pytest.mark.asyncio
+async def test_concurrent_executor_execute_replays_eager_runs(
+    executor, agent, tool_results, cycle_trace, cycle_span, invocation_state, structured_output_context, alist
+):
+    eager_result = {"toolUseId": "1", "status": "success", "content": [{"text": "eager sunny"}]}
+    eager_run = unittest.mock.Mock()
+
+    async def eager_events(results):
+        yield ToolResultEvent(eager_result)
+        results.append(eager_result)
+
+    eager_run.events = eager_events
+    tool_uses = [
+        {"name": "weather_tool", "toolUseId": "1", "input": {}},
+        {"name": "temperature_tool", "toolUseId": "2", "input": {}},
+    ]
+    stream = executor._execute(
+        agent,
+        tool_uses,
+        tool_results,
+        cycle_trace,
+        cycle_span,
+        invocation_state,
+        structured_output_context,
+        eager_runs={"1": eager_run},
+    )
+
+    tru_events = sorted(await alist(stream), key=lambda event: event.tool_use_id)
+    exp_events = [
+        ToolResultEvent(eager_result),
+        ToolResultEvent({"toolUseId": "2", "status": "success", "content": [{"text": "75F"}]}),
+    ]
+    assert tru_events == exp_events
+
+    tru_results = sorted(tool_results, key=lambda result: result.get("toolUseId"))
+    exp_results = [eager_result, exp_events[1].tool_result]
+    assert tru_results == exp_results

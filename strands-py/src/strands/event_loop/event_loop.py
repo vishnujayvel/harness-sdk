@@ -10,7 +10,6 @@ The event loop allows agents to:
 
 import asyncio
 import copy
-import inspect
 import logging
 import uuid
 import warnings
@@ -36,7 +35,6 @@ from ..telemetry.metrics import Trace, _total_prompt_tokens
 from ..telemetry.tracer import Tracer, get_tracer
 from ..tools._tool_helpers import generate_missing_tool_result_content
 from ..tools._validator import validate_and_prepare_tools
-from ..tools.executors._executor import ToolExecutor
 from ..tools.structured_output._structured_output_context import StructuredOutputContext
 from ..types._events import (
     EventLoopStopEvent,
@@ -63,7 +61,7 @@ from ..types.exceptions import (
 )
 from ..types.streaming import MetadataEvent, StopReason
 from ..types.tools import ToolChoiceToolDict, ToolResult, ToolSpec, ToolUse
-from ._eager_tools import _EagerToolStarter
+from ._eager_tools import _EagerToolRun, _EagerToolStarter
 from ._recover_message_on_max_tokens_reached import recover_message_on_max_tokens_reached
 from ._retry import ModelRetryStrategy
 from .streaming import extract_usage_metrics
@@ -304,10 +302,9 @@ async def event_loop_cycle(
                 async for model_event in model_events:
                     if isinstance(model_event, ModelStopReason):
                         stop_event = model_event
-                        continue
-                    if isinstance(model_event, ModelStreamChunkEvent):
-                        eager_tools.observe(model_event.chunk)
-                    yield model_event
+                    else:
+                        eager_tools.observe(model_event)
+                        yield model_event
 
                 stop_reason, message = stop_event.stop_reason, stop_event.message
                 _record_forced_tool_use_failure(structured_output_context, stop_reason, message, invocation_context)
@@ -318,6 +315,7 @@ async def event_loop_cycle(
 
         try:
             if stop_reason == "max_tokens":
+                await eager_tools.aclose()
                 raise MaxTokensReachedException(
                     message=(
                         "Model stopped generating due to maximum token limit. "
@@ -370,6 +368,7 @@ async def event_loop_cycle(
 
                 return
 
+            await eager_tools.aclose()
             # End the cycle and return results
             agent.event_loop_metrics.end_cycle(cycle_start_time, cycle_trace, attributes)
 
@@ -417,17 +416,17 @@ def _eager_tool_starter(
     invocation_context: InvocationContext,
 ) -> _EagerToolStarter:
     """Build the cycle's eager tool starter; it starts nothing unless the tool executor names eager tools."""
-    tool_names: frozenset[str] = getattr(agent.tool_executor, "_eager_tools", frozenset())
-    if (
-        not tool_names
-        or agent._checkpointing
-        or agent._background_tasks is not None
-        or "eager_runs" not in inspect.signature(agent.tool_executor._execute).parameters
-    ):
+    executor = agent.tool_executor
+    tool_names = executor._eager_tool_names()
+    if tool_names and (agent._checkpointing or agent._background_tasks is not None):
+        logger.debug(
+            "tool_names=<%s> | eager tool start is off for agents with checkpointing or background tasks",
+            tool_names,
+        )
         tool_names = frozenset()
 
     def start(tool_use: ToolUse, tool_results: list[ToolResult]) -> AsyncGenerator[TypedEvent, None]:
-        return ToolExecutor._stream_with_trace(
+        return executor._stream_tool(
             agent,
             tool_use,
             tool_results,
@@ -435,10 +434,10 @@ def _eager_tool_starter(
             cycle_span,
             invocation_state,
             structured_output_context,
-            invocation_context=invocation_context,
+            invocation_context,
         )
 
-    return _EagerToolStarter(tool_names, start)
+    return _EagerToolStarter(tool_names, start, agent._interrupt_state)
 
 
 async def _end_structured_output_turn(
@@ -1157,6 +1156,16 @@ async def _stop_for_interrupts(
         tracer.end_event_loop_cycle_span(span=cycle_span, message=message)
 
 
+def _tool_batch_kwargs(
+    agent: "Agent", invocation_context: InvocationContext, eager_runs: dict[str, _EagerToolRun]
+) -> dict[str, Any]:
+    """Keyword arguments for the executor's ``_execute``; ``eager_runs`` only when a call started early."""
+    kwargs = _invocation_context_kwargs(agent.tool_executor._execute, invocation_context)
+    if eager_runs:
+        kwargs["eager_runs"] = eager_runs
+    return kwargs
+
+
 async def _handle_tool_execution(
     stop_reason: StopReason,
     message: Message,
@@ -1168,7 +1177,7 @@ async def _handle_tool_execution(
     tracer: Tracer,
     structured_output_context: StructuredOutputContext,
     invocation_context: InvocationContext,
-    eager_tools: _EagerToolStarter | None = None,
+    eager_tools: _EagerToolStarter,
 ) -> AsyncGenerator[TypedEvent, None]:
     """Handles the execution of tools requested by the model during an event loop cycle.
 
@@ -1183,7 +1192,7 @@ async def _handle_tool_execution(
         tracer: Tracer instance for span management.
         structured_output_context: Optional context for structured output management.
         invocation_context: The request the tool calls belong to.
-        eager_tools: Tool calls started while the model streamed this message, if any.
+        eager_tools: Tool calls started while the model streamed this message; each is used or discarded here.
 
     Yields:
         Tool stream events along with events yielded from a recursive call to the event loop. The last event is a tuple
@@ -1214,6 +1223,7 @@ async def _handle_tool_execution(
     before_tools_event, interrupts = await agent.hooks.invoke_callbacks_async(before_tools_event)
 
     if interrupts:
+        await eager_tools.aclose()
         async for interrupt_event in _stop_for_interrupts(
             agent,
             message,
@@ -1239,6 +1249,7 @@ async def _handle_tool_execution(
     structured_output_result = None
     try:
         if cancel_message:
+            await eager_tools.aclose()
             logger.debug("tool_count=<%d> | cancellation detected before tool execution", len(tool_uses))
             for tool_use in tool_uses:
                 cancel_result: ToolResult = {
@@ -1261,8 +1272,7 @@ async def _handle_tool_execution(
             ]
             tool_results.extend(result for result in validation_results if result["toolUseId"] in pending_tool_use_ids)
 
-            eager_runs = eager_tools.claim(tool_uses) if eager_tools else {}
-            eager_kwargs: dict[str, Any] = {"eager_runs": eager_runs} if eager_runs else {}
+            eager_runs = await eager_tools.claim(tool_uses)
             tool_events = agent.tool_executor._execute(
                 agent,
                 tool_uses,
@@ -1271,8 +1281,7 @@ async def _handle_tool_execution(
                 cycle_span,
                 invocation_state,
                 structured_output_context,
-                **_invocation_context_kwargs(agent.tool_executor._execute, invocation_context),
-                **eager_kwargs,
+                **_tool_batch_kwargs(agent, invocation_context, eager_runs),
             )
             async for tool_event in _close_batch_on_cancel(
                 agent, message, tool_results, tool_events, invocation_context

@@ -494,6 +494,33 @@ class ToolExecutor(abc.ABC):
         ):
             yield event
 
+    def _eager_tool_names(self) -> frozenset[str]:
+        """Names of tools to start while the model is still streaming the rest of its message; none by default."""
+        return frozenset()
+
+    def _stream_tool(
+        self,
+        agent: "Agent",
+        tool_use: ToolUse,
+        tool_results: list[ToolResult],
+        cycle_trace: Trace,
+        cycle_span: Any,
+        invocation_state: dict[str, Any],
+        structured_output_context: StructuredOutputContext | None,
+        invocation_context: "InvocationContext | None",
+    ) -> AsyncGenerator[TypedEvent, None]:
+        """Stream one tool call of a model-driven batch, including a call started early for ``_eager_tool_names``."""
+        return ToolExecutor._stream_with_trace(
+            agent,
+            tool_use,
+            tool_results,
+            cycle_trace,
+            cycle_span,
+            invocation_state,
+            structured_output_context,
+            invocation_context=invocation_context,
+        )
+
     @abc.abstractmethod
     # pragma: no cover
     def _execute(

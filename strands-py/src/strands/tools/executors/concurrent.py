@@ -28,10 +28,14 @@ class ConcurrentToolExecutor(ToolExecutor):
             eager_tools: Names of tools to start as soon as the model finishes streaming their call, while it is still
                 streaming the rest of its message, instead of after the whole message. A started call is kept only if
                 the final message asks for the same tool with the same input; otherwise it is cancelled and its result
-                dropped, for example when the model call is retried, the agent is cancelled, or a BeforeToolsEvent
-                hook cancels or interrupts the batch. Its BeforeToolCallEvent hooks run before BeforeToolsEvent, and
-                its tool sees ``agent.messages`` without the assistant message that called it. List only tools that
-                are safe to run and discard, such as reads. Ignored for agents with checkpointing or background tasks.
+                dropped, for example when the model call is retried, the agent is cancelled, the response hits
+                max_tokens, or a BeforeToolsEvent hook cancels or interrupts the batch. Interrupts a dropped call
+                raised are forgotten, but its BeforeToolCallEvent and AfterToolCallEvent hooks, tool span, and tool
+                metrics are not undone. A started call runs before AfterModelCallEvent, guardrail redaction, and
+                BeforeToolsEvent (so a policy enforced only there does not gate it), and its tool sees
+                ``agent.messages`` without the assistant message that called it. List only tools that are safe to run
+                and discard, such as reads. Ignored for agents with checkpointing or background tasks. A subclass
+                that overrides ``_execute`` must accept and honour ``eager_runs`` to use this.
 
         Raises:
             TypeError: If ``eager_tools`` is a single string rather than a collection of names.
@@ -39,6 +43,10 @@ class ConcurrentToolExecutor(ToolExecutor):
         if isinstance(eager_tools, str):
             raise TypeError("eager_tools takes a collection of tool names, not a single string")
         self._eager_tools = frozenset(eager_tools)
+
+    @override
+    def _eager_tool_names(self) -> frozenset[str]:
+        return self._eager_tools
 
     @override
     async def _execute(
@@ -168,7 +176,7 @@ class ConcurrentToolExecutor(ToolExecutor):
             events = (
                 eager_run.events(tool_results)
                 if eager_run
-                else ToolExecutor._stream_with_trace(
+                else self._stream_tool(
                     agent,
                     tool_use,
                     tool_results,
@@ -176,7 +184,7 @@ class ConcurrentToolExecutor(ToolExecutor):
                     cycle_span,
                     invocation_state,
                     structured_output_context,
-                    invocation_context=invocation_context,
+                    invocation_context,
                 )
             )
             async for event in events:
