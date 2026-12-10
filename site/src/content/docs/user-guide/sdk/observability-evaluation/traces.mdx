@@ -4,6 +4,7 @@ description: 'Trace agent execution end to end with OpenTelemetry in Strands: ca
 tags: [observability]
 sourceLinks:
   - path: strands-py/src/strands/telemetry/tracer.py
+  - path: strands-py/src/strands/telemetry/_intervention.py
   - path: strands-ts/src/telemetry/tracer.ts
   - path: strands-rs/strands/src/telemetry/mod.rs
   - path: strands-rs/strands/src/telemetry/config.rs
@@ -295,6 +296,11 @@ Strands creates a hierarchical trace structure that mirrors the execution of you
   - Captures tool name, parameters, and results
   - Measures tool execution time
 
+- **Intervention Spans** (Python): One span per steering or intervention handler evaluation
+  - Child of the span that was current when the handler ran, usually the cycle span
+  - Records what the handler decided and why, including Guide and Deny decisions that stop a tool before it gets a tool span
+  - Model calls the handler makes, such as an LLM steering judge, nest under it
+
 ## Captured Attributes
 
 Strands traces include rich attributes that provide context for each operation.
@@ -413,6 +419,20 @@ exception's class name.
 | `gen_ai.event.start_time` | When tool execution began           |
 | `gen_ai.event.end_time`   | When tool execution completed       |
 | `gen_ai.choice`           | Formatted tool result               |
+
+### Intervention Attributes
+
+Python records these on `intervention <handler>` spans, along with the agent's `trace_attributes`. A handler that raises, or returns something that is not an action, ends its span with an error status and `error.type`. When the exporter points at Langfuse, the span also carries `langfuse.observation.type = guardrail`. The redaction policy matches `strands.intervention.reason` by its exact name, so a `gen_ai.*` pattern does not unredact it.
+
+| Attribute                              | Description                                                                                   |
+| -------------------------------------- | --------------------------------------------------------------------------------------------- |
+| `gen_ai.operation.name`                | Always `intervention`                                                                         |
+| `strands.intervention.handler`         | Name of the steering or intervention handler                                                  |
+| `strands.intervention.lifecycle_event` | Where the handler ran, such as `before_tool_call` or `after_model_call`                       |
+| `strands.intervention.tool_name`       | Tool being evaluated, on tool lifecycle events                                                |
+| `strands.intervention.tool_use_id`     | Tool call being evaluated, on tool lifecycle events                                           |
+| `strands.intervention.action`          | The decision: `proceed`, `guide`, `deny`, `confirm`, `transform` or `interrupt`               |
+| `strands.intervention.reason`          | Why the handler decided this, or the feedback or prompt it gave; follows the redaction policy |
 
 ## Visualization and Analysis
 

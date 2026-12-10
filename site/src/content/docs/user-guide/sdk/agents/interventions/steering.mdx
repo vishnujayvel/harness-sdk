@@ -206,6 +206,10 @@ The built-in tool ledger provider tracks tool call history within a session so t
 
 `LLMSteeringHandler` uses the tool ledger provider by default. In both SDKs, the ledger is stored in JSON-serializable form so it is directly accessible to LLM-based steering decisions.
 
+## Tracing steering decisions
+
+In Python, each steering evaluation is traced as an `intervention <handler>` span under the current event loop cycle, with the decision and its reason as attributes. A Guide that cancels a tool call shows up there even though the tool never gets an `execute_tool` span, and the judge model call of `LLMSteeringHandler` nests under it. See [Intervention attributes](../../observability-evaluation/traces.mdx#intervention-attributes).
+
 ## The TypeScript interventions API
 
 The TypeScript SDK builds steering on the [interventions](./index.mdx) framework, which adds a few surfaces beyond the shared model above.
