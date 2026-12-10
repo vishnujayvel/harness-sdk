@@ -28,6 +28,7 @@ from pydantic import BaseModel
 
 from ..event_loop.streaming import _normalize_messages, process_stream
 from ..types._events import ModelStopReason
+from ..types._invocation_state import _without_tool_executor_keys
 from ..types.content import ContentBlock, Message, Messages, SystemContentBlock
 from ..types.event_loop import Metrics, Usage
 from ..types.tools import ToolSpec
@@ -124,13 +125,14 @@ class ModelProxy:
         if structured_output_model:
             optional_kwargs["structured_output_model"] = structured_output_model
 
+        model_invocation_state = _without_tool_executor_keys(invocation_state) if invocation_state is not None else None
         chunks = self._model.stream(
             messages,
             tool_specs if tool_specs else None,
             system_prompt,
             tool_choice=tool_choice,
             system_prompt_content=system_prompt_content,
-            invocation_state=invocation_state,
+            invocation_state=model_invocation_state,
             model_state=model_state,
             cancel_signal=cancel_signal,
             agent_metadata=agent_metadata,

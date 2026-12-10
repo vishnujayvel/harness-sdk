@@ -154,6 +154,41 @@ async def test_stream_adds_the_call_usage_under_the_model_it_wraps(alist):
     assert invocation_context.usage_by_model == [ModelUsage(provider_name=None, model_id="model-a", usage=usage)]
 
 
+# https://github.com/strands-agents/harness-sdk/issues/6993
+@pytest.mark.asyncio
+async def test_stream_leaves_the_tool_executor_keys_out_of_the_model_invocation_state(alist):
+    model = MockedModelProvider([{"role": "assistant", "content": [{"text": "done"}]}])
+    model.stream = unittest.mock.Mock(wraps=model.stream)
+    agent = object()
+    invocation_state = {
+        "user_id": "u1",
+        "agent": agent,
+        "model": model,
+        "messages": [user({"text": "go"})],
+        "system_prompt": "sp",
+        "tool_config": {"tools": []},
+    }
+
+    await alist(ModelProxy(model).stream([user({"text": "go"})], None, None, invocation_state=invocation_state))
+
+    tru_states = (model.stream.call_args.kwargs["invocation_state"], invocation_state.keys())
+    exp_states = (
+        {"user_id": "u1", "agent": agent},
+        {"user_id", "agent", "model", "messages", "system_prompt", "tool_config"},
+    )
+    assert tru_states == exp_states
+
+
+@pytest.mark.asyncio
+async def test_stream_passes_no_invocation_state_when_given_none(alist):
+    model = MockedModelProvider([{"role": "assistant", "content": [{"text": "done"}]}])
+    model.stream = unittest.mock.Mock(wraps=model.stream)
+
+    await alist(ModelProxy(model).stream([user({"text": "go"})], None, None))
+
+    assert model.stream.call_args.kwargs["invocation_state"] is None
+
+
 @pytest.mark.asyncio
 async def test_count_tokens_counts_the_messages_it_would_send():
     model = unittest.mock.MagicMock()

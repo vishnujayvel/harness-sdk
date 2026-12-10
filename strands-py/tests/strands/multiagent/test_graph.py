@@ -4195,3 +4195,40 @@ async def test_graph_rejects_content_block_tool_use_task():
     assert calls == []
     assert model.index == 0
     assert entry.messages == []
+
+
+# https://github.com/strands-agents/harness-sdk/issues/6993
+@pytest.mark.asyncio
+async def test_graph_next_node_model_does_not_get_the_previous_node_conversation():
+    """The executor's agent keys from one node's tool call do not reach the next node's model call."""
+
+    @tool
+    def noop() -> str:
+        """Do nothing."""
+        return "ok"
+
+    first_model = MockedModelProvider(
+        [
+            {"role": "assistant", "content": [{"toolUse": {"toolUseId": "t1", "name": "noop", "input": {}}}]},
+            {"role": "assistant", "content": [{"text": "first done"}]},
+        ]
+    )
+    second_model = MockedModelProvider([{"role": "assistant", "content": [{"text": "second done"}]}])
+    second_model.stream = Mock(wraps=second_model.stream)
+    builder = GraphBuilder()
+    builder.add_node(Agent(model=first_model, tools=[noop], callback_handler=None), "first")
+    builder.add_node(Agent(model=second_model, callback_handler=None), "second")
+    builder.add_edge("first", "second")
+    builder.set_entry_point("first")
+    graph = builder.build()
+    invocation_state = {"user_id": "u1"}
+
+    await graph.invoke_async("hi", invocation_state=invocation_state)
+
+    tru_keys = (
+        second_model.stream.call_args.kwargs["invocation_state"].keys()
+        & {"user_id", "model", "messages", "system_prompt", "tool_config"},
+        {"messages", "model"} <= invocation_state.keys(),
+    )
+    exp_keys = ({"user_id"}, True)
+    assert tru_keys == exp_keys

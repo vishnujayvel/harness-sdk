@@ -383,6 +383,7 @@ class Model(abc.ABC):
             tool_choice: Selection strategy for tool invocation.
             system_prompt_content: System prompt content blocks for advanced features like caching.
             invocation_state: Caller-provided state/context that was passed to the agent when it was invoked.
+                A copy: writes to it do not reach the agent, hooks or tools.
             model_state: Runtime state for model providers (e.g., server-side response ids).
             dynamic_trailing_blocks: How many content blocks at the end of the final user message may
                 change between calls. A provider that inserts prompt cache points should place them

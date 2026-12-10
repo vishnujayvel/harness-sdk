@@ -17,6 +17,7 @@ from urllib.parse import quote
 from ..agent.agent_result import AgentResult
 from ..interrupt import Interrupt, InterruptException, _InterruptState
 from ..types._events import ToolInterruptEvent, ToolResultEvent
+from ..types._invocation_state import _TOOL_EXECUTOR_KEYS
 from ..types._snapshot import Snapshot
 from ..types.event_loop import _LIMIT_STOP_REASONS, _limit_stop_message
 from ..types.tools import ToolResultContent, ToolUse
@@ -35,20 +36,14 @@ _INTERRUPTED_TURNS_KEY = "sub_agent_interrupted_turns"
 # "guardrail_intervened" stays a success: Bedrock also reports it for masked output, which is a complete answer.
 _NO_ANSWER_STOP_REASONS = frozenset({"content_filtered", "refusal"})
 # Keys the parent's agent, event loop and tool executor write into invocation_state.
-_PARENT_LOOP_KEYS = frozenset(
-    {
-        "agent",
-        "model",
-        "messages",
-        "system_prompt",
-        "tool_config",
-        "request_state",
-        "event_loop_cycle_id",
-        "event_loop_cycle_span",
-        "event_loop_cycle_trace",
-        "event_loop_parent_cycle_id",
-    }
-)
+_PARENT_LOOP_KEYS = _TOOL_EXECUTOR_KEYS | {
+    "agent",
+    "request_state",
+    "event_loop_cycle_id",
+    "event_loop_cycle_span",
+    "event_loop_cycle_trace",
+    "event_loop_parent_cycle_id",
+}
 
 
 def _strip_parent_loop_keys(invocation_state: dict[str, Any]) -> dict[str, Any]:

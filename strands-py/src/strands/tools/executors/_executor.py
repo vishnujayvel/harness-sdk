@@ -217,6 +217,7 @@ class ToolExecutor(abc.ABC):
 
         tool_func = _lookup_tool(agent, tool_name)
 
+        # Model calls and stream events leave these out (types._invocation_state._TOOL_EXECUTOR_KEYS).
         invocation_state.update(
             {
                 "agent": agent,

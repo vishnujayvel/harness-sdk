@@ -4562,3 +4562,44 @@ def test_agent_keeps_content_filtered_partial_output_out_of_history_and_next_req
         "same_tracking_id": True,
         "sent_partial": False,
     }
+
+
+# https://github.com/strands-agents/harness-sdk/issues/6993
+@pytest.mark.asyncio
+async def test_stream_async_model_call_after_tool_call_gets_the_caller_state():
+    """The tool gets the executor's agent keys; the model calls before and after it get only the loop's state."""
+    tool_states = []
+
+    @strands.tool(context=True)
+    def noop(tool_context: ToolContext) -> str:
+        """Do nothing."""
+        tool_states.append(dict(tool_context.invocation_state))
+        return "ok"
+
+    model = MockedModelProvider(
+        [
+            {"role": "assistant", "content": [{"toolUse": {"toolUseId": "t1", "name": "noop", "input": {}}}]},
+            {"role": "assistant", "content": [{"text": "done"}]},
+        ]
+    )
+    model.stream = unittest.mock.Mock(wraps=model.stream)
+    agent = Agent(model=model, tools=[noop], system_prompt="sp", callback_handler=None)
+
+    await agent.invoke_async("hi", invocation_state={"user_id": "u1"})
+
+    loop_state = {
+        "user_id": "u1",
+        "agent": agent,
+        "request_state": unittest.mock.ANY,
+        "event_loop_cycle_id": unittest.mock.ANY,
+        "event_loop_cycle_span": unittest.mock.ANY,
+        "event_loop_cycle_trace": unittest.mock.ANY,
+    }
+    tru_model_states = [call.kwargs["invocation_state"] for call in model.stream.call_args_list]
+    exp_model_states = [loop_state, {**loop_state, "event_loop_parent_cycle_id": unittest.mock.ANY}]
+    assert tru_model_states == exp_model_states
+
+    tru_tool_state = {key: tool_states[0][key] for key in ("model", "messages", "system_prompt")}
+    exp_tool_state = {"model": model, "messages": agent.messages, "system_prompt": "sp"}
+    assert tru_tool_state == exp_tool_state
+    assert tool_states[0]["messages"] is agent.messages

@@ -2,6 +2,7 @@
 
 from unittest.mock import MagicMock, Mock
 
+import pytest
 from pydantic import BaseModel
 
 from strands.experimental.checkpoint import Checkpoint
@@ -455,3 +456,32 @@ def test_event_loop_stop_event_checkpoint_defaults_to_none() -> None:
     stop = event["stop"]
     assert len(stop) == 7
     assert stop[6] is None
+
+
+# https://github.com/strands-agents/harness-sdk/issues/6993
+@pytest.mark.parametrize(
+    ("event", "event_fields"),
+    [
+        (InitEventLoopEvent(), {"init_event_loop": True}),
+        (ModelStreamEvent({"delta": {"text": "hi"}}), {"delta": {"text": "hi"}}),
+        (EventLoopThrottleEvent(1), {"event_loop_throttled_delay": 1}),
+    ],
+    ids=["init", "model_stream", "throttle"],
+)
+def test_prepare_leaves_out_the_tool_executor_keys(event, event_fields):
+    """Stream events carry the caller's state but not the agent attributes the tool executor writes for tools."""
+    agent = Mock()
+    invocation_state = {
+        "user_id": "u1",
+        "agent": agent,
+        "model": Mock(),
+        "messages": [{"role": "user", "content": [{"text": "hi"}]}],
+        "system_prompt": "sp",
+        "tool_config": {"tools": []},
+    }
+
+    event.prepare(invocation_state)
+
+    tru_event = dict(event)
+    exp_event = {**event_fields, "user_id": "u1", "agent": agent}
+    assert tru_event == exp_event

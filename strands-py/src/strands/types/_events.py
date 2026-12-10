@@ -13,6 +13,7 @@ from typing_extensions import override
 
 from ..interrupt import Interrupt
 from ..telemetry import EventLoopMetrics
+from ._invocation_state import _without_tool_executor_keys
 from .citations import Citation
 from .content import Message
 from .event_loop import StopReason
@@ -45,7 +46,7 @@ class InitEventLoopEvent(TypedEvent):
 
     @override
     def prepare(self, invocation_state: dict) -> None:
-        self.update(invocation_state)
+        self.update(_without_tool_executor_keys(invocation_state))
 
 
 class StartEvent(TypedEvent):
@@ -114,7 +115,7 @@ class ModelStreamEvent(TypedEvent):
     @override
     def prepare(self, invocation_state: dict) -> None:
         if "delta" in self:
-            self.update(invocation_state)
+            self.update(_without_tool_executor_keys(invocation_state))
 
 
 class ToolUseStreamEvent(ModelStreamEvent):
@@ -224,7 +225,7 @@ class EventLoopThrottleEvent(TypedEvent):
 
     @override
     def prepare(self, invocation_state: dict) -> None:
-        self.update(invocation_state)
+        self.update(_without_tool_executor_keys(invocation_state))
 
 
 class ToolStreamEvent(TypedEvent):
