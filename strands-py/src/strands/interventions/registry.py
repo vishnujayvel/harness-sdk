@@ -18,6 +18,7 @@ from ..hooks.events import (
 )
 from ..hooks.registry import HookOrder, HookRegistry
 from ..interrupt import InterruptException
+from ..telemetry._intervention import intervention_span
 from ..types.content import _generate_tracking_id
 from .actions import Confirm, Deny, Guide, InterventionAction, LifecycleEvent, Proceed, Transform, default_evaluate
 from .handler import InterventionHandler
@@ -207,22 +208,10 @@ class InterventionRegistry:
 
             logger.debug("handler=<%s>, event=<%s> | evaluating", handler.name, method)
 
-            action: InterventionAction | None = None
-            try:
-                method_fn = getattr(handler, method)
-                result = method_fn(event)
-                # Overrides may be sync or async, so branch on the returned value.
-                action = await result if inspect.isawaitable(result) else result
-            except InterruptException:
-                # Intentional control flow (pauses the agent), not a handler failure.
-                # Always propagate regardless of on_error.
-                raise
-            except Exception as error:
-                action = self._handle_error(handler, method, error)
-                if action is None:
-                    continue
-
+            action, failed = await self._evaluate(handler, method, event)
             if action is None:
+                if failed:
+                    continue
                 raise TypeError(f"handler '{handler.name}.{method}' returned None; expected an InterventionAction")
 
             logger.debug("handler=<%s>, event=<%s> | returned %s", handler.name, method, action.type)
@@ -246,6 +235,32 @@ class InterventionRegistry:
             logger.debug("event=<%s> | applying accumulated guide from %d handler(s)", method, len(guides))
             feedback = "\n".join(f"[{name}] {g.feedback}" for name, g in guides)
             apply(event, Guide(feedback=feedback), "")
+
+    async def _evaluate(
+        self, handler: InterventionHandler, method: str, event: LifecycleEvent
+    ) -> tuple[InterventionAction | None, bool]:
+        """Run one handler's lifecycle method inside an intervention span.
+
+        Returns:
+            The handler's action (or its on_error replacement), and whether the handler raised.
+        """
+        tool_use = event.tool_use if isinstance(event, (BeforeToolCallEvent, AfterToolCallEvent)) else None
+        failed = False
+        with intervention_span(event.agent, handler.name, method, tool_use=tool_use) as decision:
+            try:
+                result = getattr(handler, method)(event)
+                # Overrides may be sync or async, so branch on the returned value.
+                action = await result if inspect.isawaitable(result) else result
+            except InterruptException:
+                # Intentional control flow (pauses the agent), not a handler failure.
+                # Always propagate regardless of on_error.
+                raise
+            except Exception as error:
+                failed = True
+                decision.fail(error)
+                action = self._handle_error(handler, method, error)
+            decision.record(action)
+        return action, failed
 
     def _handle_error(self, handler: InterventionHandler, method: str, error: Exception) -> InterventionAction | None:
         error_msg = str(error)

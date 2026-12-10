@@ -129,7 +129,8 @@ class Tracer:
     and tool inputs/results being fed into the model), `gen_ai.output.messages` (agent/model responses
     and tool call responses), `gen_ai.system_instructions` (system prompts), and, on execute_tool
     spans under the latest conventions, `gen_ai.tool.call.arguments` and `gen_ai.tool.call.result`
-    (tool inputs/outputs).
+    (tool inputs/outputs), and `strands.intervention.reason` (why a steering or intervention handler
+    decided what it did, which can quote tool inputs or model output).
     """
 
     def __init__(self) -> None:
@@ -214,7 +215,8 @@ class Tracer:
         Args:
             attribute_name: The canonical semantic attribute name used for policy lookup
                 (`gen_ai.input.messages`, `gen_ai.output.messages`, `gen_ai.system_instructions`,
-                `gen_ai.tool.call.arguments`, or `gen_ai.tool.call.result`). This may differ
+                `gen_ai.tool.call.arguments`, `gen_ai.tool.call.result`, or
+                `strands.intervention.reason`). This may differ
                 from the physical event field key emitted under legacy conventions (which uses
                 `content`/`message`), but the canonical name is always used so that allowlist
                 entries are independent of the convention in use.

@@ -130,3 +130,32 @@ def captured_warnings():
     with warnings.catch_warnings(record=True) as w:
         warnings.simplefilter("always")
         yield w
+
+
+## Telemetry
+
+
+@pytest.fixture
+def span_provider():
+    """An SDK tracer provider local to the test, leaving the global provider untouched."""
+    from opentelemetry.sdk.trace import TracerProvider
+
+    provider = TracerProvider()
+    yield provider
+    provider.shutdown()
+
+
+@pytest.fixture
+def intervention_span_exporter(span_provider, monkeypatch):
+    """Capture the spans the Strands tracer emits in memory."""
+    from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+    from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+
+    from strands.telemetry.tracer import Tracer
+
+    exporter = InMemorySpanExporter()
+    span_provider.add_span_processor(SimpleSpanProcessor(exporter))
+    tracer = Tracer()
+    tracer.tracer = span_provider.get_tracer("test")
+    monkeypatch.setattr("strands.telemetry.tracer._tracer_instance", tracer)
+    return exporter
