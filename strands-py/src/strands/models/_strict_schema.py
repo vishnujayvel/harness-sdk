@@ -17,8 +17,8 @@ logger = logging.getLogger(__name__)
 # Keywords that describe a property rather than constrain its value, kept on the outer node when it is made nullable.
 _ANNOTATION_KEYS = frozenset({"title", "description", "default"})
 
-# Types that take OpenAI's ``[type, "null"]`` nullable form; object and array nodes are wrapped in ``anyOf`` instead,
-# so the object check that closes them still matches.
+# Types that take OpenAI's ``[type, "null"]`` nullable form. Object and array nodes are wrapped in ``anyOf`` so they
+# keep ``"type": "object"`` and still get ``"additionalProperties": false``.
 _SCALAR_TYPES = frozenset({"string", "integer", "number", "boolean"})
 
 
@@ -142,8 +142,11 @@ def _make_nullable(schema: dict[str, Any]) -> dict[str, Any]:
     if _accepts_null(schema):
         return schema
     schema_type = schema.get("type")
-    if schema_type in _SCALAR_TYPES and "enum" not in schema and "const" not in schema:
-        return {**schema, "type": [schema_type, "null"]}
+    if "enum" not in schema and "const" not in schema:
+        if isinstance(schema_type, str) and schema_type in _SCALAR_TYPES:
+            return {**schema, "type": [schema_type, "null"]}
+        if isinstance(schema_type, list):
+            return {**schema, "type": [*schema_type, "null"]}
     inner = {key: value for key, value in schema.items() if key not in _ANNOTATION_KEYS}
     annotations = {key: value for key, value in schema.items() if key in _ANNOTATION_KEYS}
     return {"anyOf": [inner, {"type": "null"}], **annotations}
@@ -169,6 +172,26 @@ def _variants(schema: dict[str, Any]) -> list[dict[str, Any]]:
         for variant in schema[key]
         if isinstance(variant, dict)
     ]
+
+
+def has_optional_property(schema: Any) -> bool:
+    """Whether any object in the schema has a property that is not required and does not accept ``null``.
+
+    These are the properties ``require_all_properties`` makes nullable.
+    """
+    if isinstance(schema, list):
+        return any(has_optional_property(item) for item in schema)
+    if not isinstance(schema, dict):
+        return False
+    properties = schema.get("properties")
+    if isinstance(properties, dict):
+        required = set(schema.get("required", []))
+        if any(
+            name not in required and isinstance(prop, dict) and not _accepts_null(prop)
+            for name, prop in properties.items()
+        ):
+            return True
+    return any(has_optional_property(value) for value in schema.values())
 
 
 def drop_null_optional_arguments(value: Any, schema: dict[str, Any]) -> Any:
@@ -212,7 +235,9 @@ def _deref(schema: dict[str, Any], root: dict[str, Any], seen: frozenset[str]) -
     while isinstance(schema.get("$ref"), str) and schema["$ref"] not in seen:
         ref = schema["$ref"]
         seen = seen | {ref}
-        target = _resolve_ref(root, ref) or {}
+        target = dict(_resolve_ref(root, ref) or {})
+        if "properties" in schema:
+            target.pop("required", None)
         schema = {**target, **{key: item for key, item in schema.items() if key != "$ref"}}
     return schema, seen
 

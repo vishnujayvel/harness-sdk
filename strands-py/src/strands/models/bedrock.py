@@ -59,7 +59,7 @@ from ._native_output import (
     to_native_output_schema,
     unsupported_mechanisms,
 )
-from ._strict_schema import drop_null_optional_arguments, ensure_strict_json_schema
+from ._strict_schema import drop_null_optional_arguments, ensure_strict_json_schema, has_optional_property
 from ._thinking_binding import (
     THINKING_BINDING_BETA,
     StaleThinking,
@@ -197,16 +197,21 @@ def _is_openai_gpt(lowercase_model_id: str) -> bool:
     return "openai." in lowercase_model_id and "gpt-oss" not in lowercase_model_id
 
 
-def _drop_null_optional_tool_args(events: Iterable[Any], schemas: dict[str, dict[str, Any]]) -> Iterable[Any]:
+def _drop_null_optional_tool_args(
+    events: Iterable[Any], schemas: dict[str, dict[str, Any]], cancel_signal: threading.Event | None = None
+) -> Iterable[Any]:
     """Buffer the input of each tool use named in ``schemas`` and emit it once, without nulls for optional arguments.
 
     Strict tools on OpenAI GPT models make every property required, so optional ones are nullable and the model sends
-    ``null`` for those it leaves unset. Dropping them lets the tool apply its own defaults.
+    ``null`` for those it leaves unset. Dropping them lets the tool apply its own defaults. Once ``cancel_signal`` is
+    set, held deltas pass through so the caller sees the next chunk and can stop.
     """
-    return _buffer_tool_inputs(events, schemas) if schemas else events
+    return _buffer_tool_inputs(events, schemas, cancel_signal) if schemas else events
 
 
-def _buffer_tool_inputs(events: Iterable[Any], schemas: dict[str, dict[str, Any]]) -> Iterator[Any]:
+def _buffer_tool_inputs(
+    events: Iterable[Any], schemas: dict[str, dict[str, Any]], cancel_signal: threading.Event | None
+) -> Iterator[Any]:
     """Hold back the input deltas of tool uses named in ``schemas`` until their block stops, keyed by block index."""
     pending: dict[int | None, tuple[dict[str, Any], list[str]]] = {}
     for event in events:
@@ -215,7 +220,7 @@ def _buffer_tool_inputs(events: Iterable[Any], schemas: dict[str, dict[str, Any]
             tool_name = (block_start.get("start", {}).get("toolUse") or {}).get("name", "")
             if tool_name in schemas:
                 pending[block_start.get("contentBlockIndex")] = (schemas[tool_name], [])
-        elif "contentBlockDelta" in event and _is_pending_tool_input(event["contentBlockDelta"], pending):
+        elif "contentBlockDelta" in event and _is_held_tool_input(event["contentBlockDelta"], pending, cancel_signal):
             block_delta = event["contentBlockDelta"]
             pending[block_delta.get("contentBlockIndex")][1].append(block_delta["delta"]["toolUse"].get("input", ""))
             continue
@@ -226,7 +231,12 @@ def _buffer_tool_inputs(events: Iterable[Any], schemas: dict[str, dict[str, Any]
         yield event
 
 
-def _is_pending_tool_input(block_delta: dict[str, Any], pending: dict[int | None, Any]) -> bool:
+def _is_held_tool_input(
+    block_delta: dict[str, Any], pending: dict[int | None, Any], cancel_signal: threading.Event | None
+) -> bool:
+    """Whether a delta is tool input for a buffered block, while the stream is not cancelled."""
+    if cancel_signal is not None and cancel_signal.is_set():
+        return False
     return block_delta.get("contentBlockIndex") in pending and "toolUse" in block_delta.get("delta", {})
 
 
@@ -2092,11 +2102,11 @@ class BedrockModel(Model):
         """
         if not (tool_specs and self.config.get("strict_tools") and _is_openai_gpt(self.config["model_id"].lower())):
             return {}
+        # Converse rejects duplicate tool names, so each name maps to one schema.
         return {
-            tool_spec["name"]: schema
+            tool_spec["name"]: tool_spec["inputSchema"]["json"]
             for tool_spec in tool_specs
-            if ensure_strict_json_schema(schema := tool_spec["inputSchema"]["json"], require_all_properties=True)
-            != ensure_strict_json_schema(schema)
+            if has_optional_property(tool_spec["inputSchema"]["json"])
         }
 
     def _stream(
@@ -2176,7 +2186,9 @@ class BedrockModel(Model):
                 last_stop_reason: str | None = None
                 text_block_open = False
                 try:
-                    for chunk in _drop_null_optional_tool_args(response["stream"], nullable_tool_schemas):
+                    for chunk in _drop_null_optional_tool_args(
+                        response["stream"], nullable_tool_schemas, cancel_signal
+                    ):
                         if cancel_signal is not None and cancel_signal.is_set():
                             # Closing from this thread only: botocore's teardown is not safe against a
                             # read in flight, and this thread is the one reading.

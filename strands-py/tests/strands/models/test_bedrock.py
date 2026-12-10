@@ -8687,3 +8687,22 @@ async def test_stream_tags_claude_signed_and_redacted_reasoning(bedrock_client, 
 
     reasoning = [block["reasoningContent"] for block in message["content"] if "reasoningContent" in block]
     assert reasoning == [{**signed, "providerData": tag}, {**redacted, "providerData": tag}]
+
+
+@pytest.mark.asyncio
+async def test_stream_cancel_signal_stops_while_strict_tool_input_is_buffered(bedrock_client, messages, alist):
+    cancel_signal = threading.Event()
+    tool_input_deltas = [
+        {"contentBlockDelta": {"contentBlockIndex": 0, "delta": {"toolUse": {"input": " "}}}} for _ in range(100)
+    ]
+    chunks = [*_optional_param_tool_use_stream('{"query": "cats"}')[:2], *tool_input_deltas]
+    event_stream = _FakeEventStream(
+        chunks, on_chunk=lambda chunk: cancel_signal.set() if chunk is tool_input_deltas[5] else None
+    )
+    bedrock_client.converse_stream.return_value = {"stream": event_stream}
+    model = BedrockModel(model_id="us.openai.gpt-6.2-sol", strict_tools=True)
+
+    await alist(model.stream(messages, tool_specs=[_OPTIONAL_PARAM_TOOL_SPEC], cancel_signal=cancel_signal))
+
+    assert event_stream.closed
+    assert len(event_stream.emitted) == 8

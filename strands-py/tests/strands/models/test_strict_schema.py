@@ -1,4 +1,6 @@
-from strands.models._strict_schema import drop_null_optional_arguments, ensure_strict_json_schema
+import pytest
+
+from strands.models._strict_schema import drop_null_optional_arguments, ensure_strict_json_schema, has_optional_property
 
 
 def test_basic_object():
@@ -525,3 +527,62 @@ def test_drop_null_optional_arguments_uses_only_the_union_variant_that_fits():
         "pick": {"b": "x", "shared": None}
     }
     assert drop_null_optional_arguments({"pick": {"shared": None}}, schema) == {"pick": {"shared": None}}
+
+
+def test_require_all_properties_adds_null_to_type_lists():
+    schema = {"type": "object", "properties": {"a": {"type": ["string", "integer"]}}}
+
+    result = ensure_strict_json_schema(schema, require_all_properties=True)
+
+    assert result["properties"] == {"a": {"type": ["string", "integer", "null"]}}
+
+
+def test_require_all_properties_keeps_object_annotations_on_the_outer_node():
+    schema = {
+        "type": "object",
+        "properties": {"o": {"type": "object", "properties": {}, "default": {}, "title": "O"}},
+    }
+
+    result = ensure_strict_json_schema(schema, require_all_properties=True)
+
+    assert result["properties"]["o"] == {
+        "anyOf": [
+            {"type": "object", "properties": {}, "additionalProperties": False, "required": []},
+            {"type": "null"},
+        ],
+        "default": {},
+        "title": "O",
+    }
+
+
+@pytest.mark.parametrize(
+    ("schema", "expected"),
+    [
+        ({"type": "object", "properties": {}}, False),
+        ({"type": "object", "properties": {"a": {}, "b": {}}, "required": ["b", "a"]}, False),
+        ({"type": "object", "properties": {"a": {"type": ["string", "null"]}}}, False),
+        ({"type": "object", "properties": {"a": {"type": "string"}}}, True),
+        (
+            {
+                "type": "object",
+                "properties": {"o": {"$ref": "#/$defs/O"}},
+                "required": ["o"],
+                "$defs": {"O": {"type": "object", "properties": {"k": {"type": "string"}}}},
+            },
+            True,
+        ),
+    ],
+)
+def test_has_optional_property(schema, expected):
+    assert has_optional_property(schema) is expected
+
+
+def test_drop_null_optional_arguments_uses_own_required_for_ref_with_properties():
+    schema = {
+        "type": "object",
+        "properties": {"o": {"$ref": "#/$defs/O", "properties": {"k": {"type": "string"}}}},
+        "required": ["o"],
+        "$defs": {"O": {"type": "object", "properties": {"k": {"type": "string"}}, "required": ["k"]}},
+    }
+
+    assert drop_null_optional_arguments({"o": {"k": None}}, schema) == {"o": {}}
