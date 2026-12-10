@@ -28,6 +28,7 @@ class _EagerToolRun:
     def __init__(self, tool_use: ToolUse, start: _StartTool) -> None:
         self.requested: ToolUse = copy.deepcopy(tool_use)
         self.interrupt_ids: list[str] = []
+        self.consumed = False
         self._results: list[ToolResult] = []
         self._queue: asyncio.Queue[Any] = asyncio.Queue()
         self.task = asyncio.create_task(self._drain(start(tool_use, self._results)))
@@ -56,6 +57,7 @@ class _EagerToolRun:
 
     async def events(self, tool_results: list[ToolResult]) -> AsyncGenerator[TypedEvent, None]:
         """Replay the run's events as they arrive, then add its result to ``tool_results``."""
+        self.consumed = True
         try:
             while (item := await self._queue.get()) is not _DONE:
                 if isinstance(item, BaseException):
@@ -91,16 +93,16 @@ class _EagerToolStarter:
         self, exc_type: type[BaseException] | None, exc: BaseException | None, traceback: TracebackType | None
     ) -> None:
         claimed, self._claimed = self._claimed, {}
-        self._release(self._take_unclaimed() + list(claimed.values()), keep_interrupts_of=set(claimed))
+        self._release(self._take_unclaimed() + list(claimed.values()))
 
     def observe(self, event: TypedEvent) -> None:
         if not self._tool_names or not isinstance(event, ModelStreamChunkEvent):
             return
         chunk = event.chunk
         if "messageStart" in chunk:
-            # A new message means the model call was retried; the previous attempt's runs are stale.
-            for run in self._runs.values():
-                run.cancel()
+            # A new message means the model call was retried; the previous attempt's runs are stale. Their
+            # interrupts are forgotten now, before a new run can register one under the same toolUseId-scoped id.
+            self._release(self._runs.values())
             self._stale.extend(self._runs.values())
             self._runs, self._block = {}, {}
         elif "contentBlockStart" in chunk:
@@ -117,34 +119,33 @@ class _EagerToolStarter:
             run = self._runs.get(tool_use["toolUseId"])
             if run is not None and run.matches(tool_use):
                 self._claimed[tool_use["toolUseId"]] = self._runs.pop(tool_use["toolUseId"])
-        await self._discard(self._take_unclaimed(), keep_interrupts_of=set(self._claimed))
+        await self._discard(self._take_unclaimed())
         return dict(self._claimed)
 
     async def aclose(self) -> None:
         """Discard every run, claimed or not; a claimed run the executor already consumed is left as it finished."""
         claimed, self._claimed = self._claimed, {}
-        await self._discard(self._take_unclaimed() + list(claimed.values()), keep_interrupts_of=set(claimed))
+        await self._discard(self._take_unclaimed() + list(claimed.values()))
 
     def _take_unclaimed(self) -> list[_EagerToolRun]:
         runs = [*self._stale, *self._runs.values()]
         self._runs, self._stale = {}, []
         return runs
 
-    async def _discard(self, runs: list[_EagerToolRun], keep_interrupts_of: set[str]) -> None:
-        self._release(runs, keep_interrupts_of)
+    async def _discard(self, runs: list[_EagerToolRun]) -> None:
+        self._release(runs)
         await asyncio.gather(*(run.task for run in runs), return_exceptions=True)
 
-    def _release(self, runs: Iterable[_EagerToolRun], keep_interrupts_of: set[str]) -> None:
-        """Cancel ``runs`` and forget their interrupts, except for the toolUseIds in ``keep_interrupts_of``.
-
-        Interrupt ids are scoped to the toolUseId, so a stale run may share an id with the claimed run that owns it.
-        """
+    def _release(self, runs: Iterable[_EagerToolRun]) -> None:
+        """Cancel ``runs`` and forget the interrupts of those the executor never replayed."""
         for run in runs:
             run.cancel()
-            if run.requested["toolUseId"] in keep_interrupts_of:
+            if run.consumed:
                 continue
             for interrupt_id in run.interrupt_ids:
                 self._interrupt_state.interrupts.pop(interrupt_id, None)
+            # Cleared so a later release cannot pop an id that a newer run has registered since.
+            run.interrupt_ids.clear()
 
     def _add_tool_delta(self, delta: Mapping[str, Any] | None) -> None:
         if delta is None:

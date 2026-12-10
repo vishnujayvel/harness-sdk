@@ -570,6 +570,7 @@ async def test_claim_keeps_interrupt_shared_by_stale_and_claimed_run():
     await asyncio.sleep(0)
 
     tru_claimed = await starter.claim([{"toolUseId": "t1", "name": "lookup", "input": {"city": "Paris"}}])
+    [event async for event in tru_claimed["t1"].events([])]
     await starter.aclose()
 
     assert list(tru_claimed) == ["t1"]
@@ -604,3 +605,85 @@ async def test_claim_cancelled_midway_still_cancels_every_run():
     for _ in range(3):
         await asyncio.sleep(0)
     assert sorted(cancelled_ids) == ["dropped", "kept"]
+
+
+def interrupting_start(interrupt_state: _InterruptState, name_for: dict[str, str]):
+    async def start(tool_use, tool_results):
+        name = name_for[tool_use["input"]["city"]]
+        interrupt = Interrupt(id=f"v1:before_tool_call:{tool_use['toolUseId']}:{name}", name=name)
+        interrupt_state.interrupts.setdefault(interrupt.id, interrupt)
+        yield ToolInterruptEvent(tool_use, [interrupt])
+        await asyncio.sleep(10)
+
+    return start
+
+
+@pytest.mark.asyncio
+async def test_observe_new_message_forgets_stale_run_interrupts():
+    interrupt_state = _InterruptState()
+    start = interrupting_start(interrupt_state, {"Paris": "stale", "Rome": "fresh"})
+    starter = _EagerToolStarter(frozenset({"lookup"}), start, interrupt_state)
+
+    for chunk in tool_use_chunks("lookup", "t1", {"city": "Paris"}):
+        starter.observe(ModelStreamChunkEvent(chunk))
+    await asyncio.sleep(0)
+    starter.observe(ModelStreamChunkEvent({"messageStart": {"role": "assistant"}}))
+    for chunk in tool_use_chunks("lookup", "t1", {"city": "Rome"}):
+        starter.observe(ModelStreamChunkEvent(chunk))
+    await asyncio.sleep(0)
+
+    assert list(interrupt_state.interrupts) == ["v1:before_tool_call:t1:fresh"]
+    await starter.aclose()
+    assert interrupt_state.interrupts == {}
+
+
+@pytest.mark.asyncio
+async def test_exit_forgets_interrupts_without_waiting():
+    interrupt_state = _InterruptState()
+    starter = _EagerToolStarter(
+        frozenset({"lookup"}), interrupting_start(interrupt_state, {"Paris": "ask"}), interrupt_state
+    )
+
+    with starter:
+        for chunk in tool_use_chunks("lookup", "t1", {"city": "Paris"}):
+            starter.observe(ModelStreamChunkEvent(chunk))
+        await asyncio.sleep(0)
+        assert list(interrupt_state.interrupts) == ["v1:before_tool_call:t1:ask"]
+
+    assert interrupt_state.interrupts == {}
+
+
+@pytest.mark.asyncio
+async def test_observe_new_message_drops_partial_block():
+    start = unittest.mock.Mock()
+    starter = _EagerToolStarter(frozenset({"lookup"}), start, _InterruptState())
+
+    for chunk in [
+        {"contentBlockStart": {"start": {"toolUse": {"name": "lookup", "toolUseId": "t1"}}}},
+        {"messageStart": {"role": "assistant"}},
+        {"contentBlockDelta": {"delta": {"toolUse": {"input": "{}"}}}},
+        {"contentBlockStop": {}},
+    ]:
+        starter.observe(ModelStreamChunkEvent(chunk))
+
+    start.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_handle_tool_execution_stops_claimed_run_when_executor_fails():
+    class FailingExecutor(ConcurrentToolExecutor):
+        async def _execute(self, *args, eager_runs=None, **kwargs):
+            raise RuntimeError("executor failed")
+            yield
+
+    lookup = Lookup(block=True)
+    model = GatedModel([tool_use_message(("lookup", "t1", {"city": "Paris"})), end_message()], lookup.started)
+    agent = Agent(
+        model=model, tools=[lookup.tool], tool_executor=FailingExecutor(eager_tools=["lookup"]), callback_handler=None
+    )
+
+    with pytest.raises(Exception, match="executor failed"):
+        await agent.invoke_async("weather?")
+
+    assert model.started_before_message_stop == [True]
+    assert lookup.cancelled == ["Paris"]
