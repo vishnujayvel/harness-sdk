@@ -318,29 +318,60 @@ def test_require_all_properties_makes_optional_properties_nullable():
         "type": "object",
         "properties": {
             "query": {"type": "string", "description": "what to find"},
-            "max_results": {
-                "anyOf": [{"type": "integer", "minimum": 1}, {"type": "null"}],
-                "description": "how many",
-                "default": 5,
-            },
+            "max_results": {"type": ["integer", "null"], "description": "how many", "default": 5, "minimum": 1},
         },
         "required": ["query", "max_results"],
         "additionalProperties": False,
     }
 
 
-def test_require_all_properties_keeps_properties_that_already_accept_null():
-    optional_by_anyof = {"anyOf": [{"type": "string"}, {"type": "null"}], "default": None}
-    optional_by_type_list = {"type": ["string", "null"]}
+def test_require_all_properties_wraps_non_scalar_optional_properties_in_any_of():
     schema = {
         "type": "object",
-        "properties": {"a": optional_by_anyof, "b": optional_by_type_list},
+        "properties": {
+            "color": {"type": "string", "enum": ["red", "blue"], "description": "a color"},
+            "options": {"type": "object", "properties": {"x": {"type": "string"}}, "required": ["x"]},
+            "tags": {"type": "array", "items": {"type": "string"}},
+            "ref": {"$ref": "#/$defs/Thing", "description": "a thing"},
+        },
+        "$defs": {"Thing": {"type": "object", "properties": {"y": {"type": "string"}}, "required": ["y"]}},
     }
 
     result = ensure_strict_json_schema(schema, require_all_properties=True)
 
-    assert result["properties"] == {"a": optional_by_anyof, "b": optional_by_type_list}
-    assert result["required"] == ["a", "b"]
+    assert result["properties"] == {
+        "color": {"anyOf": [{"type": "string", "enum": ["red", "blue"]}, {"type": "null"}], "description": "a color"},
+        "options": {
+            "anyOf": [
+                {
+                    "type": "object",
+                    "properties": {"x": {"type": "string"}},
+                    "required": ["x"],
+                    "additionalProperties": False,
+                },
+                {"type": "null"},
+            ]
+        },
+        "tags": {"anyOf": [{"type": "array", "items": {"type": "string"}}, {"type": "null"}]},
+        "ref": {"anyOf": [{"$ref": "#/$defs/Thing"}, {"type": "null"}], "description": "a thing"},
+    }
+    assert result["required"] == ["color", "options", "tags", "ref"]
+
+
+def test_require_all_properties_keeps_properties_that_already_accept_null():
+    already_nullable = {
+        "a": {"anyOf": [{"type": "string"}, {"type": "null"}], "default": None},
+        "b": {"type": ["string", "null"]},
+        "c": {"enum": ["x", None]},
+        "d": {"const": None},
+        "e": {"oneOf": [{"type": "string"}, {"type": "null"}]},
+    }
+    schema = {"type": "object", "properties": already_nullable}
+
+    result = ensure_strict_json_schema(schema, require_all_properties=True)
+
+    assert result["properties"] == already_nullable
+    assert result["required"] == ["a", "b", "c", "d", "e"]
 
 
 def test_require_all_properties_makes_nested_optional_properties_nullable():
@@ -361,7 +392,7 @@ def test_require_all_properties_makes_nested_optional_properties_nullable():
     assert result["properties"] == {"options": {"$ref": "#/$defs/Options"}}
     assert result["$defs"]["Options"] == {
         "type": "object",
-        "properties": {"limit": {"anyOf": [{"type": "integer"}, {"type": "null"}], "default": 5}},
+        "properties": {"limit": {"type": ["integer", "null"], "default": 5}},
         "required": ["limit"],
         "additionalProperties": False,
     }
@@ -438,3 +469,59 @@ def test_drop_null_optional_arguments_does_not_mutate_input():
     drop_null_optional_arguments(tool_input, schema)
 
     assert tool_input == {"a": None}
+
+
+def test_drop_null_optional_arguments_merges_all_of_and_follows_chained_refs():
+    schema = {
+        "type": "object",
+        "properties": {
+            "merged": {"allOf": [{"$ref": "#/$defs/Base"}, {"properties": {"extra": {"type": "string"}}}]},
+            "chained": {"$ref": "#/$defs/Alias"},
+        },
+        "required": ["merged", "chained"],
+        "$defs": {
+            "Alias": {"$ref": "#/$defs/Base"},
+            "Base": {"type": "object", "properties": {"limit": {"type": "integer", "default": 5}}},
+        },
+    }
+    tool_input = {"merged": {"limit": None, "extra": None}, "chained": {"limit": None}}
+
+    assert drop_null_optional_arguments(tool_input, schema) == {"merged": {}, "chained": {}}
+
+
+def test_drop_null_optional_arguments_stops_on_recursive_refs():
+    schema = {
+        "type": "object",
+        "properties": {"node": {"$ref": "#/$defs/A"}},
+        "required": ["node"],
+        "$defs": {"A": {"anyOf": [{"$ref": "#/$defs/A"}, {"type": "null"}]}},
+    }
+    all_of_schema = {"$ref": "#/$defs/B", "$defs": {"B": {"allOf": [{"$ref": "#/$defs/B"}]}}}
+
+    assert drop_null_optional_arguments({"node": {"k": None}}, schema) == {"node": {"k": None}}
+    assert drop_null_optional_arguments({"k": None}, all_of_schema) == {"k": None}
+
+
+def test_drop_null_optional_arguments_uses_only_the_union_variant_that_fits():
+    schema = {
+        "type": "object",
+        "properties": {
+            "pick": {
+                "anyOf": [
+                    {"type": "object", "properties": {"a": {"type": "string"}, "shared": {"type": "string"}}},
+                    {
+                        "type": "object",
+                        "properties": {"b": {"type": "string"}, "shared": {"type": "string"}},
+                        "required": ["shared"],
+                    },
+                ]
+            }
+        },
+        "required": ["pick"],
+    }
+
+    assert drop_null_optional_arguments({"pick": {"a": "x", "shared": None}}, schema) == {"pick": {"a": "x"}}
+    assert drop_null_optional_arguments({"pick": {"b": "x", "shared": None}}, schema) == {
+        "pick": {"b": "x", "shared": None}
+    }
+    assert drop_null_optional_arguments({"pick": {"shared": None}}, schema) == {"pick": {"shared": None}}

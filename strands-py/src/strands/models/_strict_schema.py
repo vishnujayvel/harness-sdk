@@ -17,6 +17,10 @@ logger = logging.getLogger(__name__)
 # Keywords that describe a property rather than constrain its value, kept on the outer node when it is made nullable.
 _ANNOTATION_KEYS = frozenset({"title", "description", "default"})
 
+# Types that take OpenAI's ``[type, "null"]`` nullable form; object and array nodes are wrapped in ``anyOf`` instead,
+# so the object check that closes them still matches.
+_SCALAR_TYPES = frozenset({"string", "integer", "number", "boolean"})
+
 
 def ensure_strict_json_schema(
     schema: dict[str, Any],
@@ -131,21 +135,40 @@ def _require_all_properties(schema: dict[str, Any], properties: dict[str, Any]) 
 
 
 def _make_nullable(schema: dict[str, Any]) -> dict[str, Any]:
-    """Wrap a property schema so it also accepts ``null``, keeping its annotations on the outer node."""
+    """Make a property schema also accept ``null``, keeping its annotations on the outer node.
+
+    A scalar ``type`` takes OpenAI's ``[type, "null"]`` form; anything else is wrapped in ``anyOf``.
+    """
     if _accepts_null(schema):
         return schema
+    schema_type = schema.get("type")
+    if schema_type in _SCALAR_TYPES and "enum" not in schema and "const" not in schema:
+        return {**schema, "type": [schema_type, "null"]}
     inner = {key: value for key, value in schema.items() if key not in _ANNOTATION_KEYS}
     annotations = {key: value for key, value in schema.items() if key in _ANNOTATION_KEYS}
     return {"anyOf": [inner, {"type": "null"}], **annotations}
 
 
 def _accepts_null(schema: dict[str, Any]) -> bool:
-    """Whether a schema node explicitly allows ``null`` through its type or an ``anyOf`` variant."""
+    """Whether a schema node explicitly allows ``null`` through its type, enum, const or a union variant."""
     schema_type = schema.get("type")
     if schema_type == "null" or (isinstance(schema_type, list) and "null" in schema_type):
         return True
-    any_of = schema.get("anyOf")
-    return isinstance(any_of, list) and any(isinstance(variant, dict) and _accepts_null(variant) for variant in any_of)
+    enum = schema.get("enum")
+    if (isinstance(enum, list) and None in enum) or ("const" in schema and schema["const"] is None):
+        return True
+    return any(_accepts_null(variant) for variant in _variants(schema))
+
+
+def _variants(schema: dict[str, Any]) -> list[dict[str, Any]]:
+    """The ``anyOf`` and ``oneOf`` alternatives of a schema node."""
+    return [
+        variant
+        for key in ("anyOf", "oneOf")
+        if isinstance(schema.get(key), list)
+        for variant in schema[key]
+        if isinstance(variant, dict)
+    ]
 
 
 def drop_null_optional_arguments(value: Any, schema: dict[str, Any]) -> Any:
@@ -153,6 +176,7 @@ def drop_null_optional_arguments(value: Any, schema: dict[str, Any]) -> Any:
 
     A property is dropped only when it is absent from the original schema's ``required`` list and the original
     property schema does not itself accept ``null``, so the tool sees the argument as omitted and applies its default.
+    Where the schema does not say unambiguously which object shape a value has, the value is left as it is.
 
     Args:
         value: The tool input the model produced.
@@ -165,43 +189,68 @@ def drop_null_optional_arguments(value: Any, schema: dict[str, Any]) -> Any:
 
 
 def _drop_nulls(value: Any, schema: dict[str, Any], *, root: dict[str, Any]) -> Any:
-    node = _schema_for_value(value, schema, root)
+    """Drop unset optional nulls from ``value`` and, recursively, from the objects and arrays inside it."""
     if isinstance(value, list):
-        items = node.get("items")
-        return [_drop_nulls(item, items, root=root) for item in value] if isinstance(items, dict) else value
-
-    properties = node.get("properties")
-    if not isinstance(value, dict) or not isinstance(properties, dict):
+        items = _items_schema(schema, root, frozenset())
+        return [_drop_nulls(item, items, root=root) for item in value] if items is not None else value
+    if not isinstance(value, dict):
         return value
 
-    required = set(node.get("required", []))
+    shape = _object_shape(value, schema, root, frozenset())
+    if shape is None:
+        return value
+    properties, required = shape
     return {
-        key: _drop_nulls(item, properties[key], root=root) if isinstance(properties.get(key), dict) else item
+        key: _drop_nulls(item, properties[key], root=root) if key in properties else item
         for key, item in value.items()
-        if not _is_unset_optional(key, item, properties, required)
+        if not (item is None and key in properties and key not in required and not _accepts_null(properties[key]))
     }
 
 
-def _is_unset_optional(key: str, item: Any, properties: dict[str, Any], required: set[str]) -> bool:
-    prop_schema = properties.get(key)
-    return item is None and key not in required and isinstance(prop_schema, dict) and not _accepts_null(prop_schema)
+def _deref(schema: dict[str, Any], root: dict[str, Any], seen: frozenset[str]) -> tuple[dict[str, Any], frozenset[str]]:
+    """Follow a chain of ``$ref`` pointers, stopping at a ref already followed on this path."""
+    while isinstance(schema.get("$ref"), str) and schema["$ref"] not in seen:
+        ref = schema["$ref"]
+        seen = seen | {ref}
+        target = _resolve_ref(root, ref) or {}
+        schema = {**target, **{key: item for key, item in schema.items() if key != "$ref"}}
+    return schema, seen
 
 
-def _schema_for_value(value: Any, schema: dict[str, Any], root: dict[str, Any]) -> dict[str, Any]:
-    """Follow ``$ref`` and pick the ``anyOf`` variant that describes ``value``'s container shape."""
-    ref = schema.get("$ref")
-    if isinstance(ref, str):
-        schema = {**(_resolve_ref(root, ref) or {}), **{key: item for key, item in schema.items() if key != "$ref"}}
+def _object_shape(
+    value: dict[str, Any], schema: dict[str, Any], root: dict[str, Any], seen: frozenset[str]
+) -> tuple[dict[str, dict[str, Any]], set[str]] | None:
+    """The properties and required names describing ``value``, merging ``allOf`` entries and picking a union variant.
 
-    shape_key = "items" if isinstance(value, list) else "properties"
-    any_of = schema.get("anyOf")
-    for variant in any_of if isinstance(any_of, list) else []:
-        if not isinstance(variant, dict):
-            continue
-        resolved = _schema_for_value(value, variant, root)
-        if shape_key in resolved:
-            return resolved
-    return schema
+    Returns None when no shape, or more than one union variant, fits the value's keys.
+    """
+    node, seen = _deref(schema, root, seen)
+    properties = {key: item for key, item in (node.get("properties") or {}).items() if isinstance(item, dict)}
+    required = set(node.get("required", []))
+    for entry in node.get("allOf") or []:
+        entry_shape = _object_shape(value, entry, root, seen) if isinstance(entry, dict) else None
+        if entry_shape is not None:
+            properties.update(entry_shape[0])
+            required.update(entry_shape[1])
+    if properties:
+        return properties, required
+
+    fitting = [
+        shape
+        for variant in _variants(node)
+        if (shape := _object_shape(value, variant, root, seen)) is not None and value.keys() <= shape[0].keys()
+    ]
+    return fitting[0] if len(fitting) == 1 else None
+
+
+def _items_schema(schema: dict[str, Any], root: dict[str, Any], seen: frozenset[str]) -> dict[str, Any] | None:
+    """The ``items`` schema describing an array value, from the node itself or its only array variant."""
+    node, seen = _deref(schema, root, seen)
+    items = node.get("items")
+    if isinstance(items, dict):
+        return items
+    fitting = [found for variant in _variants(node) if (found := _items_schema(variant, root, seen)) is not None]
+    return fitting[0] if len(fitting) == 1 else None
 
 
 def _resolve_ref(root: dict[str, Any], ref: str) -> dict[str, Any] | None:

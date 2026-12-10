@@ -207,32 +207,41 @@ def _drop_null_optional_tool_args(events: Iterable[Any], schemas: dict[str, dict
 
 
 def _buffer_tool_inputs(events: Iterable[Any], schemas: dict[str, dict[str, Any]]) -> Iterator[Any]:
-    buffered: list[str] | None = None
-    schema: dict[str, Any] = {}
+    """Hold back the input deltas of tool uses named in ``schemas`` until their block stops, keyed by block index."""
+    pending: dict[int | None, tuple[dict[str, Any], list[str]]] = {}
     for event in events:
-        tool_start = event.get("contentBlockStart", {}).get("start", {}).get("toolUse")
-        if tool_start is not None:
-            schema = schemas.get(tool_start.get("name", ""), {})
-            buffered = [] if schema else None
-        elif buffered is not None and "contentBlockDelta" in event:
-            buffered.append(event["contentBlockDelta"]["delta"].get("toolUse", {}).get("input", ""))
+        if "contentBlockStart" in event:
+            block_start = event["contentBlockStart"]
+            tool_name = (block_start.get("start", {}).get("toolUse") or {}).get("name", "")
+            if tool_name in schemas:
+                pending[block_start.get("contentBlockIndex")] = (schemas[tool_name], [])
+        elif "contentBlockDelta" in event and _is_pending_tool_input(event["contentBlockDelta"], pending):
+            block_delta = event["contentBlockDelta"]
+            pending[block_delta.get("contentBlockIndex")][1].append(block_delta["delta"]["toolUse"].get("input", ""))
             continue
-        elif buffered is not None and "contentBlockStop" in event:
-            yield _tool_input_delta(event, "".join(buffered), schema)
-            buffered = None
+        elif "contentBlockStop" in event and event["contentBlockStop"].get("contentBlockIndex") in pending:
+            index = event["contentBlockStop"].get("contentBlockIndex")
+            schema, parts = pending.pop(index)
+            yield _tool_input_delta(index, "".join(parts), schema)
         yield event
 
 
-def _tool_input_delta(stop_event: dict[str, Any], raw_input: str, schema: dict[str, Any]) -> dict[str, Any]:
+def _is_pending_tool_input(block_delta: dict[str, Any], pending: dict[int | None, Any]) -> bool:
+    return block_delta.get("contentBlockIndex") in pending and "toolUse" in block_delta.get("delta", {})
+
+
+def _tool_input_delta(index: int | None, raw_input: str, schema: dict[str, Any]) -> dict[str, Any]:
     """Build the single tool input delta for a buffered tool use, keeping the raw input if it is not a JSON object."""
     try:
         tool_input = json.loads(raw_input)
     except ValueError:
         tool_input = None
     if isinstance(tool_input, dict):
-        raw_input = json.dumps(drop_null_optional_arguments(tool_input, schema))
+        cleaned_input = drop_null_optional_arguments(tool_input, schema)
+        if cleaned_input != tool_input:
+            logger.debug("content_block_index=<%s> | dropped null optional tool arguments", index)
+            raw_input = json.dumps(cleaned_input)
 
-    index = stop_event["contentBlockStop"].get("contentBlockIndex")
     return {
         "contentBlockDelta": {
             **({"contentBlockIndex": index} if index is not None else {}),
@@ -521,9 +530,10 @@ class BedrockModel(Model):
                 Bedrock's strict mode compiles tool schemas into a constrained-decoding grammar and
                 restricts which JSON Schema features tool input schemas may use (for example, "oneOf"
                 is unsupported and optional parameters are capped across all tools in the request).
-                OpenAI GPT models also require every property to be listed as required, so for those models
-                each optional parameter is sent as required and nullable, and a null the model returns for it
-                is dropped before the tool runs, so the tool's default applies.
+                OpenAI GPT models (recognized by an "openai." model ID other than gpt-oss) also require every
+                property to be listed as required, so for those models each optional parameter is sent
+                as required and nullable, and a null the model returns for it is dropped before the tool
+                runs, so the tool's default applies.
                 A schema that uses an unsupported feature fails at request time with a
                 ValidationException.
                 See https://docs.aws.amazon.com/bedrock/latest/userguide/structured-output.html
@@ -2076,10 +2086,18 @@ class BedrockModel(Model):
                 cancel_poll.cancel()
 
     def _nullable_optional_tool_schemas(self, tool_specs: list[ToolSpec] | None) -> dict[str, dict[str, Any]]:
-        """Original input schemas, by tool name, of the tools whose optional arguments strict mode made nullable."""
+        """Original input schemas, by tool name, of the tools whose optional arguments strict mode made nullable.
+
+        The model ID decides, so an application inference profile ARN for a GPT model is not recognized.
+        """
         if not (tool_specs and self.config.get("strict_tools") and _is_openai_gpt(self.config["model_id"].lower())):
             return {}
-        return {tool_spec["name"]: tool_spec["inputSchema"]["json"] for tool_spec in tool_specs}
+        return {
+            tool_spec["name"]: schema
+            for tool_spec in tool_specs
+            if ensure_strict_json_schema(schema := tool_spec["inputSchema"]["json"], require_all_properties=True)
+            != ensure_strict_json_schema(schema)
+        }
 
     def _stream(
         self,

@@ -1051,7 +1051,7 @@ def test_format_request_strict_tools_openai_gpt_requires_optional_params_as_null
         "type": "object",
         "properties": {
             "query": {"type": "string"},
-            "max_results": {"anyOf": [{"type": "integer"}, {"type": "null"}], "default": 5},
+            "max_results": {"type": ["integer", "null"], "default": 5},
         },
         "required": ["query", "max_results"],
         "additionalProperties": False,
@@ -1119,6 +1119,53 @@ async def test_stream_passes_tool_input_through_unless_strict_openai_gpt(
     events = await alist(model.stream(messages, tool_specs=[_OPTIONAL_PARAM_TOOL_SPEC]))
 
     assert events == stream
+
+
+@pytest.mark.asyncio
+async def test_stream_strict_tools_openai_gpt_buffers_only_its_tool_block(bedrock_client, alist, messages):
+    all_required_spec: ToolSpec = {
+        "name": "lookup",
+        "description": "Lookup",
+        "inputSchema": {"json": {"type": "object", "properties": {"id": {"type": "string"}}, "required": ["id"]}},
+    }
+    stream = [
+        {"messageStart": {"role": "assistant"}},
+        {"contentBlockStart": {"contentBlockIndex": 0, "start": {"toolUse": {"toolUseId": "t1", "name": "search"}}}},
+        {"contentBlockStart": {"contentBlockIndex": 1, "start": {"toolUse": {"toolUseId": "t2", "name": "lookup"}}}},
+        {"contentBlockDelta": {"contentBlockIndex": 0, "delta": {"toolUse": {"input": '{"query": "a", '}}}},
+        {"contentBlockDelta": {"contentBlockIndex": 1, "delta": {"toolUse": {"input": '{"id": "x"}'}}}},
+        {"contentBlockDelta": {"contentBlockIndex": 2, "delta": {"text": "Looking."}}},
+        {"contentBlockStop": {"contentBlockIndex": 1}},
+        {"contentBlockDelta": {"contentBlockIndex": 0, "delta": {"toolUse": {"input": '"max_results": null}'}}}},
+        {"contentBlockStop": {"contentBlockIndex": 2}},
+        {"contentBlockStop": {"contentBlockIndex": 0}},
+        {"messageStop": {"stopReason": "tool_use"}},
+    ]
+    bedrock_client.converse_stream.return_value = {"stream": list(stream)}
+    model = BedrockModel(model_id="us.openai.gpt-6.2-sol", strict_tools=True)
+
+    events = await alist(model.stream(messages, tool_specs=[_OPTIONAL_PARAM_TOOL_SPEC, all_required_spec]))
+
+    assert events == [
+        *stream[:3],
+        *stream[4:7],
+        stream[8],
+        {"contentBlockDelta": {"contentBlockIndex": 0, "delta": {"toolUse": {"input": '{"query": "a"}'}}}},
+        *stream[9:],
+    ]
+
+
+@pytest.mark.asyncio
+async def test_stream_strict_tools_openai_gpt_content_filter_drops_buffered_tool_use(bedrock_client, alist, messages):
+    events = _optional_param_tool_use_stream('{"query": "cats", "max_results": null}')[:3]
+    bedrock_client.converse_stream.return_value = {
+        "stream": _converse_stream_failing_with(events, "validationException", _CONTENT_FILTER_MESSAGE)
+    }
+    model = BedrockModel(model_id="us.openai.gpt-6.2-sol", strict_tools=True)
+
+    stop_event = (await alist(process_stream(model.stream(messages, tool_specs=[_OPTIONAL_PARAM_TOOL_SPEC]))))[-1]
+
+    assert (stop_event.stop_reason, stop_event.message) == ("content_filtered", {"role": "assistant", "content": []})
 
 
 @pytest.mark.asyncio
