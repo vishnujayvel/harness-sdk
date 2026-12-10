@@ -66,6 +66,7 @@ def mock_agent():
     agent.trace_span = None
     agent.trace_attributes = {}
     agent.tool_executor = Mock()
+    agent.tool_executor._eager_tool_names.return_value = frozenset()
     agent._append_messages = AsyncMock()
 
     # Set up _interrupt_state properly

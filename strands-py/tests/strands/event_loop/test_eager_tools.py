@@ -1,4 +1,5 @@
 import asyncio
+import contextvars
 import json
 import unittest.mock
 from typing import Any
@@ -8,24 +9,39 @@ import pytest
 import strands
 from strands import Agent
 from strands.event_loop._eager_tools import _EagerToolStarter
-from strands.hooks import AfterModelCallEvent, AfterToolCallEvent, BeforeToolCallEvent, BeforeToolsEvent
-from strands.interrupt import _InterruptState
+from strands.hooks import (
+    AfterModelCallEvent,
+    AfterToolCallEvent,
+    BeforeModelCallEvent,
+    BeforeToolCallEvent,
+    BeforeToolsEvent,
+)
+from strands.interrupt import Interrupt, _InterruptState
 from strands.tools.executors import ConcurrentToolExecutor
-from strands.types._events import ModelStreamChunkEvent, ToolResultEvent
+from strands.types._events import ModelStreamChunkEvent, ToolInterruptEvent, ToolResultEvent
 from strands.types.exceptions import MaxTokensReachedException
 from tests.fixtures.mocked_model_provider import MockedModelProvider
 
-# Loop ticks the model yields before ending a tool-use message: enough for an eager run to reach its tool body.
-GATE_TICKS = 200
+# Upper bound on how long the model waits for an eager run; a run that starts returns the wait at once.
+GATE_SECONDS = 5.0
+# For tests where no run should start: long enough for one that wrongly did to reach its tool body.
+SHORT_GATE_SECONDS = 0.05
 
 
 class GatedModel(MockedModelProvider):
     """Before ending a tool-use message, yields control until ``started`` is set, recording whether it was."""
 
-    def __init__(self, responses: list[Any], started: asyncio.Event, stop_reason: str = "tool_use") -> None:
+    def __init__(
+        self,
+        responses: list[Any],
+        started: asyncio.Event,
+        stop_reason: str = "tool_use",
+        gate_seconds: float = GATE_SECONDS,
+    ) -> None:
         super().__init__(responses)
         self.started = started
         self.stop_reason = stop_reason
+        self.gate_seconds = gate_seconds
         self.on_gate = lambda: None
         self.started_before_message_stop: list[bool] = []
 
@@ -39,10 +55,10 @@ class GatedModel(MockedModelProvider):
             yield event
 
     async def _gate(self) -> None:
-        for _ in range(GATE_TICKS):
-            if self.started.is_set():
-                break
-            await asyncio.sleep(0)
+        try:
+            await asyncio.wait_for(self.started.wait(), self.gate_seconds)
+        except asyncio.TimeoutError:
+            pass
         self.started_before_message_stop.append(self.started.is_set())
         self.on_gate()
 
@@ -57,6 +73,7 @@ class Lookup:
             self.release.set()
         self.calls: list[str] = []
         self.cancelled: list[str] = []
+        self.cancelled_event = asyncio.Event()
 
         @strands.tool(name="lookup")
         async def lookup(city: str) -> str:
@@ -67,6 +84,7 @@ class Lookup:
                 await self.release.wait()
             except asyncio.CancelledError:
                 self.cancelled.append(city)
+                self.cancelled_event.set()
                 raise
             return f"sunny in {city}"
 
@@ -128,7 +146,7 @@ async def test_event_loop_cycle_eager_history_matches_default():
             tool_use_message(("lookup", "t1", {"city": "Paris"}), ("lookup", "t2", {"city": "Rome"})),
             end_message(),
         ]
-        model = GatedModel(responses, lookup.started)
+        model = GatedModel(responses, lookup.started, gate_seconds=GATE_SECONDS if eager_tools else SHORT_GATE_SECONDS)
         agent = make_agent(model, [lookup.tool], eager_tools)
         await agent.invoke_async("weather?")
         messages = [
@@ -145,7 +163,11 @@ async def test_event_loop_cycle_eager_history_matches_default():
 @pytest.mark.asyncio
 async def test_event_loop_cycle_unlisted_tool_waits_for_message():
     lookup = Lookup()
-    model = GatedModel([tool_use_message(("lookup", "t1", {"city": "Paris"})), end_message()], lookup.started)
+    model = GatedModel(
+        [tool_use_message(("lookup", "t1", {"city": "Paris"})), end_message()],
+        lookup.started,
+        gate_seconds=SHORT_GATE_SECONDS,
+    )
     agent = make_agent(model, [lookup.tool], ["other"])
 
     await agent.invoke_async("weather?")
@@ -308,8 +330,7 @@ async def test_event_loop_cycle_closed_stream_cancels_run():
         if lookup.started.is_set():
             break
     await stream.aclose()
-    for _ in range(GATE_TICKS):
-        await asyncio.sleep(0)
+    await asyncio.wait_for(lookup.cancelled_event.wait(), GATE_SECONDS)
 
     assert lookup.cancelled == ["Paris"]
 
@@ -317,11 +338,16 @@ async def test_event_loop_cycle_closed_stream_cancels_run():
 @pytest.mark.asyncio
 async def test_event_loop_cycle_checkpointing_agent_starts_no_eager_runs():
     lookup = Lookup()
-    model = GatedModel([tool_use_message(("lookup", "t1", {"city": "Paris"})), end_message()], lookup.started)
+    model = GatedModel(
+        [tool_use_message(("lookup", "t1", {"city": "Paris"})), end_message()],
+        lookup.started,
+        gate_seconds=SHORT_GATE_SECONDS,
+    )
     agent = make_agent(model, [lookup.tool], ["lookup"])
     agent._checkpointing = True
 
-    await agent.invoke_async("weather?")
+    with pytest.warns(UserWarning, match="eager_tools is ignored"):
+        await agent.invoke_async("weather?")
 
     assert model.started_before_message_stop == [False]
 
@@ -363,7 +389,7 @@ async def test_claim_returns_only_unchanged_calls():
     assert started_ids == ["same", "changed", "dropped"]
     assert list(tru_claimed) == ["same"]
     assert cancelled_ids == ["changed", "dropped"]
-    await tru_claimed["same"].discard(_InterruptState())
+    await starter.aclose()
 
 
 @pytest.mark.asyncio
@@ -408,3 +434,173 @@ async def test_observe_new_message_cancels_previous_attempt_runs():
 
     assert tru_claimed == {}
     assert cancelled_ids == ["t1"]
+
+
+@pytest.mark.asyncio
+async def test_event_loop_cycle_executor_without_eager_runs_starts_nothing():
+    class OldExecutor(ConcurrentToolExecutor):
+        async def _execute(
+            self,
+            agent,
+            tool_uses,
+            tool_results,
+            cycle_trace,
+            cycle_span,
+            invocation_state,
+            structured_output_context=None,
+        ):
+            async for event in super()._execute(
+                agent, tool_uses, tool_results, cycle_trace, cycle_span, invocation_state, structured_output_context
+            ):
+                yield event
+
+    lookup = Lookup()
+    model = GatedModel(
+        [tool_use_message(("lookup", "t1", {"city": "Paris"})), end_message()],
+        lookup.started,
+        gate_seconds=SHORT_GATE_SECONDS,
+    )
+    agent = Agent(
+        model=model, tools=[lookup.tool], tool_executor=OldExecutor(eager_tools=["lookup"]), callback_handler=None
+    )
+
+    with pytest.warns(UserWarning, match="does not take eager_runs"):
+        await agent.invoke_async("weather?")
+
+    assert model.started_before_message_stop == [False]
+    assert lookup.calls == ["Paris"]
+
+
+@pytest.mark.asyncio
+async def test_event_loop_cycle_eager_tool_sees_context_set_before_model_call():
+    request_id: contextvars.ContextVar[str] = contextvars.ContextVar("request_id", default="unset")
+    seen: list[str] = []
+    started = asyncio.Event()
+
+    @strands.tool(name="lookup")
+    async def lookup(city: str) -> str:
+        """Look up a city."""
+        seen.append(request_id.get())
+        started.set()
+        return "sunny"
+
+    model = GatedModel([tool_use_message(("lookup", "t1", {"city": "Paris"})), end_message()], started)
+    agent = make_agent(model, [lookup], ["lookup"])
+    agent.hooks.add_callback(BeforeModelCallEvent, lambda event: request_id.set("from-hook"))
+
+    await agent.invoke_async("weather?")
+
+    assert model.started_before_message_stop == [True]
+    assert seen == ["from-hook"]
+
+
+@pytest.mark.asyncio
+async def test_event_loop_cycle_hook_error_in_eager_run_matches_default():
+    async def run(eager_tools: list[str]) -> list[Any]:
+        lookup = Lookup()
+        model = GatedModel(
+            [tool_use_message(("lookup", "t1", {"city": "Paris"})), end_message()],
+            asyncio.Event(),
+            gate_seconds=SHORT_GATE_SECONDS,
+        )
+        agent = make_agent(model, [lookup.tool], eager_tools)
+
+        def fail(event: BeforeToolCallEvent) -> None:
+            raise ValueError("hook failed")
+
+        agent.hooks.add_callback(BeforeToolCallEvent, fail)
+        try:
+            await agent.invoke_async("weather?")
+        except Exception as error:
+            return [type(error).__name__, str(error.__cause__ or error)]
+        return tool_results(agent)
+
+    tru_outcome = await run(["lookup"])
+    exp_outcome = await run([])
+    assert tru_outcome == exp_outcome
+
+
+@pytest.mark.asyncio
+async def test_event_loop_cycle_claimed_run_interrupt_resumes():
+    lookup = Lookup()
+    approved = asyncio.Event()
+    model = GatedModel([tool_use_message(("lookup", "t1", {"city": "Paris"})), end_message()], approved)
+    agent = make_agent(model, [lookup.tool], ["lookup"])
+
+    def ask_first(event: BeforeToolCallEvent) -> None:
+        approved.set()
+        event.interrupt("approve")
+
+    agent.hooks.add_callback(BeforeToolCallEvent, ask_first)
+
+    first = await agent.invoke_async("weather?")
+    assert first.stop_reason == "interrupt"
+    assert model.started_before_message_stop == [True]
+
+    responses = [
+        {"interruptResponse": {"interruptId": interrupt.id, "response": "yes"}} for interrupt in first.interrupts
+    ]
+    second = await agent.invoke_async(responses)
+
+    assert second.stop_reason == "end_turn"
+    assert lookup.calls == ["Paris"]
+
+
+@pytest.mark.asyncio
+async def test_claim_keeps_interrupt_shared_by_stale_and_claimed_run():
+    interrupt_state = _InterruptState()
+
+    async def start(tool_use, tool_results):
+        interrupt = Interrupt(id="v1:before_tool_call:t1:approve", name="approve")
+        interrupt_state.interrupts.setdefault(interrupt.id, interrupt)
+        yield ToolInterruptEvent(tool_use, [interrupt])
+
+    starter = _EagerToolStarter(frozenset({"lookup"}), start, interrupt_state)
+    for chunk in [
+        {"messageStart": {"role": "assistant"}},
+        *tool_use_chunks("lookup", "t1", {"city": "Paris"}),
+    ]:
+        starter.observe(ModelStreamChunkEvent(chunk))
+    await asyncio.sleep(0)
+    for chunk in [
+        {"messageStart": {"role": "assistant"}},
+        *tool_use_chunks("lookup", "t1", {"city": "Paris"}),
+    ]:
+        starter.observe(ModelStreamChunkEvent(chunk))
+    await asyncio.sleep(0)
+
+    tru_claimed = await starter.claim([{"toolUseId": "t1", "name": "lookup", "input": {"city": "Paris"}}])
+    await starter.aclose()
+
+    assert list(tru_claimed) == ["t1"]
+    assert list(interrupt_state.interrupts) == ["v1:before_tool_call:t1:approve"]
+
+
+@pytest.mark.asyncio
+async def test_claim_cancelled_midway_still_cancels_every_run():
+    cancelled_ids: list[str] = []
+    unwinding = asyncio.Event()
+
+    async def start(tool_use, tool_results):
+        try:
+            await asyncio.sleep(10)
+        except asyncio.CancelledError:
+            cancelled_ids.append(tool_use["toolUseId"])
+            unwinding.set()
+            await asyncio.sleep(10)
+            raise
+        yield ToolResultEvent({"toolUseId": tool_use["toolUseId"], "status": "success", "content": []})
+
+    starter = _EagerToolStarter(frozenset({"lookup"}), start, _InterruptState())
+    with starter:
+        for chunk in [*tool_use_chunks("lookup", "kept", {}), *tool_use_chunks("lookup", "dropped", {})]:
+            starter.observe(ModelStreamChunkEvent(chunk))
+        await asyncio.sleep(0)
+        claim = asyncio.create_task(starter.claim([{"toolUseId": "kept", "name": "lookup", "input": {}}]))
+        await asyncio.wait_for(unwinding.wait(), GATE_SECONDS)
+        claim.cancel()
+        await asyncio.gather(claim, return_exceptions=True)
+
+    for _ in range(3):
+        await asyncio.sleep(0)
+    assert sorted(cancelled_ids) == ["dropped", "kept"]

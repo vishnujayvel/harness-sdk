@@ -10,6 +10,7 @@ The event loop allows agents to:
 
 import asyncio
 import copy
+import inspect
 import logging
 import uuid
 import warnings
@@ -418,26 +419,39 @@ def _eager_tool_starter(
     """Build the cycle's eager tool starter; it starts nothing unless the tool executor names eager tools."""
     executor = agent.tool_executor
     tool_names = executor._eager_tool_names()
-    if tool_names and (agent._checkpointing or agent._background_tasks is not None):
-        logger.debug(
-            "tool_names=<%s> | eager tool start is off for agents with checkpointing or background tasks",
-            tool_names,
-        )
+    off_reason = _eager_tools_off_reason(agent) if tool_names else None
+    if off_reason:
+        warnings.warn(f"eager_tools is ignored: {off_reason}", UserWarning, stacklevel=2)
         tool_names = frozenset()
 
-    def start(tool_use: ToolUse, tool_results: list[ToolResult]) -> AsyncGenerator[TypedEvent, None]:
-        return executor._stream_tool(
-            agent,
-            tool_use,
-            tool_results,
-            cycle_trace,
-            cycle_span,
-            invocation_state,
-            structured_output_context,
-            invocation_context,
-        )
+    async def start(tool_use: ToolUse, tool_results: list[ToolResult]) -> AsyncGenerator[TypedEvent, None]:
+        # The run starts while the model span is current; its hooks and middleware belong under the cycle span.
+        with trace_api.use_span(cycle_span, end_on_exit=False):
+            async for event in executor._stream_tool(
+                agent,
+                tool_use,
+                tool_results,
+                cycle_trace,
+                cycle_span,
+                invocation_state,
+                structured_output_context,
+                invocation_context,
+            ):
+                yield event
 
     return _EagerToolStarter(tool_names, start, agent._interrupt_state)
+
+
+def _eager_tools_off_reason(agent: "Agent") -> str | None:
+    """Why the agent cannot start tools early, or None when it can."""
+    if agent._checkpointing:
+        return "the agent checkpoints after the model call"
+    if agent._background_tasks is not None:
+        return "the agent runs background tasks"
+    parameters = inspect.signature(agent.tool_executor._execute).parameters
+    if "eager_runs" not in parameters:
+        return "the tool executor's _execute does not take eager_runs"
+    return None
 
 
 async def _end_structured_output_turn(
@@ -1296,6 +1310,8 @@ async def _handle_tool_execution(
                     yield StructuredOutputEvent(structured_output=structured_output_result)
                     structured_output_context.stop_loop = True
     finally:
+        # Stops claimed runs the executor never consumed, including when the batch was cancelled mid-claim.
+        await eager_tools.aclose()
         # Always pair BeforeToolsEvent with AfterToolsEvent, even on cancel/interrupt/error paths.
         tool_result_message: Message = {
             "role": "user",

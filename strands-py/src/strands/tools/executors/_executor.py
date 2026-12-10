@@ -509,7 +509,7 @@ class ToolExecutor(abc.ABC):
         structured_output_context: StructuredOutputContext | None,
         invocation_context: "InvocationContext | None",
     ) -> AsyncGenerator[TypedEvent, None]:
-        """Stream one tool call of a model-driven batch, including a call started early for ``_eager_tool_names``."""
+        """Stream one model-driven tool call; the event loop also uses it to start ``_eager_tool_names`` calls early."""
         return ToolExecutor._stream_with_trace(
             agent,
             tool_use,

@@ -377,3 +377,13 @@ async def test_concurrent_executor_execute_replays_eager_runs(
     tru_results = sorted(tool_results, key=lambda result: result.get("toolUseId"))
     exp_results = [eager_result, exp_events[1].tool_result]
     assert tru_results == exp_results
+
+
+def test_concurrent_executor_subclass_without_super_init_has_no_eager_tools():
+    class NoSuperInit(ConcurrentToolExecutor):
+        def __init__(self):
+            self.custom = True
+
+    tru_names = NoSuperInit()._eager_tool_names()
+    exp_names = frozenset()
+    assert tru_names == exp_names

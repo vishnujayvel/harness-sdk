@@ -21,6 +21,8 @@ if TYPE_CHECKING:  # pragma: no cover
 class ConcurrentToolExecutor(ToolExecutor):
     """Concurrent tool executor."""
 
+    _eager_tools: frozenset[str] = frozenset()
+
     def __init__(self, *, eager_tools: Iterable[str] = ()) -> None:
         """Initialize the executor.
 
