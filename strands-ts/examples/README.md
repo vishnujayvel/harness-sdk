@@ -29,3 +29,4 @@ npm start
 | [telemetry](./telemetry/)             | OpenTelemetry tracing with Jaeger (requires Docker, see its [README](./telemetry/README.md))                  |
 | [decisions](./decisions/)             | Decision-model primitive — ask closed questions with typed answers and `Uncertain(reason)`                    |
 | [model-routing](./model-routing/)     | `ModelRouter` with `ClassifierStrategy`, routing an easy and a hard question to a fast and an advanced model  |
+| [steering](./steering/)               | `SteeringHandler` with a custom context provider: guide tool calls and replies, confirm large refunds         |
