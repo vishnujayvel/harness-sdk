@@ -1,7 +1,7 @@
 """Concurrent tool executor implementation."""
 
 import asyncio
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Iterable
 from typing import TYPE_CHECKING, Any
 
 from typing_extensions import override
@@ -14,11 +14,31 @@ from ._executor import ToolExecutor
 if TYPE_CHECKING:  # pragma: no cover
     from ...agent import Agent
     from ...agent.invocation_context import InvocationContext
+    from ...event_loop._eager_tools import _EagerToolRun
     from ..structured_output._structured_output_context import StructuredOutputContext
 
 
 class ConcurrentToolExecutor(ToolExecutor):
     """Concurrent tool executor."""
+
+    def __init__(self, *, eager_tools: Iterable[str] = ()) -> None:
+        """Initialize the executor.
+
+        Args:
+            eager_tools: Names of tools to start as soon as the model finishes streaming their call, while it is still
+                streaming the rest of its message, instead of after the whole message. A started call is kept only if
+                the final message asks for the same tool with the same input; otherwise it is cancelled and its result
+                dropped, for example when the model call is retried, the agent is cancelled, or a BeforeToolsEvent
+                hook cancels or interrupts the batch. Its BeforeToolCallEvent hooks run before BeforeToolsEvent, and
+                its tool sees ``agent.messages`` without the assistant message that called it. List only tools that
+                are safe to run and discard, such as reads. Ignored for agents with checkpointing or background tasks.
+
+        Raises:
+            TypeError: If ``eager_tools`` is a single string rather than a collection of names.
+        """
+        if isinstance(eager_tools, str):
+            raise TypeError("eager_tools takes a collection of tool names, not a single string")
+        self._eager_tools = frozenset(eager_tools)
 
     @override
     async def _execute(
@@ -31,6 +51,7 @@ class ConcurrentToolExecutor(ToolExecutor):
         invocation_state: dict[str, Any],
         structured_output_context: "StructuredOutputContext | None" = None,
         invocation_context: "InvocationContext | None" = None,
+        eager_runs: "dict[str, _EagerToolRun] | None" = None,
     ) -> AsyncGenerator[TypedEvent, None]:
         """Execute tools concurrently.
 
@@ -44,10 +65,13 @@ class ConcurrentToolExecutor(ToolExecutor):
             structured_output_context: Context for structured output handling.
             invocation_context: The request the tool calls belong to, handed to each tool's
                 ``ToolContext``.
+            eager_runs: Calls already started while the model streamed, keyed by toolUseId; their events are
+                replayed instead of starting the tool again.
 
         Yields:
             Events from the tool execution stream.
         """
+        eager_runs = eager_runs or {}
         task_queue: asyncio.Queue[tuple[int, Any]] = asyncio.Queue()
         task_events = [asyncio.Event() for _ in tool_uses]
         task_results: list[list[ToolResult]] = [[] for _ in tool_uses]
@@ -72,6 +96,7 @@ class ConcurrentToolExecutor(ToolExecutor):
                             stop_event,
                             structured_output_context,
                             invocation_context,
+                            eager_runs.get(tool_use["toolUseId"]),
                         )
                     )
                 )
@@ -120,6 +145,7 @@ class ConcurrentToolExecutor(ToolExecutor):
         stop_event: object,
         structured_output_context: "StructuredOutputContext | None",
         invocation_context: "InvocationContext | None" = None,
+        eager_run: "_EagerToolRun | None" = None,
     ) -> None:
         """Execute a single tool and put results in the task queue.
 
@@ -136,17 +162,22 @@ class ConcurrentToolExecutor(ToolExecutor):
             stop_event: Sentinel object to signal task completion.
             structured_output_context: Context for structured output handling.
             invocation_context: The request the tool call belongs to.
+            eager_run: The call, when it already started while the model streamed.
         """
         try:
-            events = ToolExecutor._stream_with_trace(
-                agent,
-                tool_use,
-                tool_results,
-                cycle_trace,
-                cycle_span,
-                invocation_state,
-                structured_output_context,
-                invocation_context=invocation_context,
+            events = (
+                eager_run.events(tool_results)
+                if eager_run
+                else ToolExecutor._stream_with_trace(
+                    agent,
+                    tool_use,
+                    tool_results,
+                    cycle_trace,
+                    cycle_span,
+                    invocation_state,
+                    structured_output_context,
+                    invocation_context=invocation_context,
+                )
             )
             async for event in events:
                 task_queue.put_nowait((task_id, event))

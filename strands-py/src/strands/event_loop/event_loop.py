@@ -10,6 +10,7 @@ The event loop allows agents to:
 
 import asyncio
 import copy
+import inspect
 import logging
 import uuid
 import warnings
@@ -35,6 +36,7 @@ from ..telemetry.metrics import Trace, _total_prompt_tokens
 from ..telemetry.tracer import Tracer, get_tracer
 from ..tools._tool_helpers import generate_missing_tool_result_content
 from ..tools._validator import validate_and_prepare_tools
+from ..tools.executors._executor import ToolExecutor
 from ..tools.structured_output._structured_output_context import StructuredOutputContext
 from ..types._events import (
     EventLoopStopEvent,
@@ -61,6 +63,7 @@ from ..types.exceptions import (
 )
 from ..types.streaming import MetadataEvent, StopReason
 from ..types.tools import ToolChoiceToolDict, ToolResult, ToolSpec, ToolUse
+from ._eager_tools import _EagerToolStarter
 from ._recover_message_on_max_tokens_reached import recover_message_on_max_tokens_reached
 from ._retry import ModelRetryStrategy
 from .streaming import extract_usage_metrics
@@ -271,8 +274,11 @@ async def event_loop_cycle(
         custom_trace_attributes=agent.trace_attributes,
     )
     invocation_state["event_loop_cycle_span"] = cycle_span
+    eager_tools = _eager_tool_starter(
+        agent, cycle_trace, cycle_span, invocation_state, structured_output_context, invocation_context
+    )
 
-    with trace_api.use_span(cycle_span, end_on_exit=False):
+    with trace_api.use_span(cycle_span, end_on_exit=False), eager_tools:
         try:
             # Resume a tool interrupt by replaying its stored message instead of calling the model.
             pending_tool_execution = agent._interrupt_state.pending_tool_execution
@@ -298,8 +304,10 @@ async def event_loop_cycle(
                 async for model_event in model_events:
                     if isinstance(model_event, ModelStopReason):
                         stop_event = model_event
-                    else:
-                        yield model_event
+                        continue
+                    if isinstance(model_event, ModelStreamChunkEvent):
+                        eager_tools.observe(model_event.chunk)
+                    yield model_event
 
                 stop_reason, message = stop_event.stop_reason, stop_event.message
                 _record_forced_tool_use_failure(structured_output_context, stop_reason, message, invocation_context)
@@ -355,6 +363,7 @@ async def event_loop_cycle(
                     tracer=tracer,
                     structured_output_context=structured_output_context,
                     invocation_context=invocation_context,
+                    eager_tools=eager_tools,
                 )
                 async for tool_event in tool_events:
                     yield tool_event
@@ -397,6 +406,39 @@ async def event_loop_cycle(
             logger.error("exception=<%s> | event loop cycle failed", type(e).__name__)
             logger.debug("event loop cycle failed", exc_info=True)
             raise EventLoopException(e, invocation_state["request_state"]) from e
+
+
+def _eager_tool_starter(
+    agent: "Agent",
+    cycle_trace: Trace,
+    cycle_span: Any,
+    invocation_state: dict[str, Any],
+    structured_output_context: StructuredOutputContext,
+    invocation_context: InvocationContext,
+) -> _EagerToolStarter:
+    """Build the cycle's eager tool starter; it starts nothing unless the tool executor names eager tools."""
+    tool_names: frozenset[str] = getattr(agent.tool_executor, "_eager_tools", frozenset())
+    if (
+        not tool_names
+        or agent._checkpointing
+        or agent._background_tasks is not None
+        or "eager_runs" not in inspect.signature(agent.tool_executor._execute).parameters
+    ):
+        tool_names = frozenset()
+
+    def start(tool_use: ToolUse, tool_results: list[ToolResult]) -> AsyncGenerator[TypedEvent, None]:
+        return ToolExecutor._stream_with_trace(
+            agent,
+            tool_use,
+            tool_results,
+            cycle_trace,
+            cycle_span,
+            invocation_state,
+            structured_output_context,
+            invocation_context=invocation_context,
+        )
+
+    return _EagerToolStarter(tool_names, start)
 
 
 async def _end_structured_output_turn(
@@ -1126,6 +1168,7 @@ async def _handle_tool_execution(
     tracer: Tracer,
     structured_output_context: StructuredOutputContext,
     invocation_context: InvocationContext,
+    eager_tools: _EagerToolStarter | None = None,
 ) -> AsyncGenerator[TypedEvent, None]:
     """Handles the execution of tools requested by the model during an event loop cycle.
 
@@ -1140,6 +1183,7 @@ async def _handle_tool_execution(
         tracer: Tracer instance for span management.
         structured_output_context: Optional context for structured output management.
         invocation_context: The request the tool calls belong to.
+        eager_tools: Tool calls started while the model streamed this message, if any.
 
     Yields:
         Tool stream events along with events yielded from a recursive call to the event loop. The last event is a tuple
@@ -1217,6 +1261,8 @@ async def _handle_tool_execution(
             ]
             tool_results.extend(result for result in validation_results if result["toolUseId"] in pending_tool_use_ids)
 
+            eager_runs = eager_tools.claim(tool_uses) if eager_tools else {}
+            eager_kwargs: dict[str, Any] = {"eager_runs": eager_runs} if eager_runs else {}
             tool_events = agent.tool_executor._execute(
                 agent,
                 tool_uses,
@@ -1226,6 +1272,7 @@ async def _handle_tool_execution(
                 invocation_state,
                 structured_output_context,
                 **_invocation_context_kwargs(agent.tool_executor._execute, invocation_context),
+                **eager_kwargs,
             )
             async for tool_event in _close_batch_on_cancel(
                 agent, message, tool_results, tool_events, invocation_context
