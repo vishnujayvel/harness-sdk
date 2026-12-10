@@ -9,7 +9,7 @@ import logging
 import os
 import threading
 import warnings
-from collections.abc import AsyncGenerator, Callable, Iterable, ValuesView
+from collections.abc import AsyncGenerator, Callable, Iterable, Iterator, ValuesView
 from typing import Any, Literal, TypeVar, cast
 
 import boto3
@@ -59,7 +59,7 @@ from ._native_output import (
     to_native_output_schema,
     unsupported_mechanisms,
 )
-from ._strict_schema import ensure_strict_json_schema
+from ._strict_schema import drop_null_optional_arguments, ensure_strict_json_schema
 from ._thinking_binding import (
     THINKING_BINDING_BETA,
     StaleThinking,
@@ -195,6 +195,50 @@ def _converse_takes_gpt_cache_points(model_id: str, model_info: ModelInfo) -> bo
 
 def _is_openai_gpt(lowercase_model_id: str) -> bool:
     return "openai." in lowercase_model_id and "gpt-oss" not in lowercase_model_id
+
+
+def _drop_null_optional_tool_args(events: Iterable[Any], schemas: dict[str, dict[str, Any]]) -> Iterable[Any]:
+    """Buffer the input of each tool use named in ``schemas`` and emit it once, without nulls for optional arguments.
+
+    Strict tools on OpenAI GPT models make every property required, so optional ones are nullable and the model sends
+    ``null`` for those it leaves unset. Dropping them lets the tool apply its own defaults.
+    """
+    return _buffer_tool_inputs(events, schemas) if schemas else events
+
+
+def _buffer_tool_inputs(events: Iterable[Any], schemas: dict[str, dict[str, Any]]) -> Iterator[Any]:
+    buffered: list[str] | None = None
+    schema: dict[str, Any] = {}
+    for event in events:
+        tool_start = event.get("contentBlockStart", {}).get("start", {}).get("toolUse")
+        if tool_start is not None:
+            schema = schemas.get(tool_start.get("name", ""), {})
+            buffered = [] if schema else None
+        elif buffered is not None and "contentBlockDelta" in event:
+            buffered.append(event["contentBlockDelta"]["delta"].get("toolUse", {}).get("input", ""))
+            continue
+        elif buffered is not None and "contentBlockStop" in event:
+            yield _tool_input_delta(event, "".join(buffered), schema)
+            buffered = None
+        yield event
+
+
+def _tool_input_delta(stop_event: dict[str, Any], raw_input: str, schema: dict[str, Any]) -> dict[str, Any]:
+    """Build the single tool input delta for a buffered tool use, keeping the raw input if it is not a JSON object."""
+    try:
+        tool_input = json.loads(raw_input)
+    except ValueError:
+        tool_input = None
+    if isinstance(tool_input, dict):
+        raw_input = json.dumps(drop_null_optional_arguments(tool_input, schema))
+
+    index = stop_event["contentBlockStop"].get("contentBlockIndex")
+    return {
+        "contentBlockDelta": {
+            **({"contentBlockIndex": index} if index is not None else {}),
+            "delta": {"toolUse": {"input": raw_input}},
+        }
+    }
 
 
 def _step_back_to_text(content: list[dict[str, Any]], idx: int) -> int:
@@ -477,6 +521,9 @@ class BedrockModel(Model):
                 Bedrock's strict mode compiles tool schemas into a constrained-decoding grammar and
                 restricts which JSON Schema features tool input schemas may use (for example, "oneOf"
                 is unsupported and optional parameters are capped across all tools in the request).
+                OpenAI GPT models also require every property to be listed as required, so for those models
+                each optional parameter is sent as required and nullable, and a null the model returns for it
+                is dropped before the tool runs, so the tool's default applies.
                 A schema that uses an unsupported feature fails at request time with a
                 ValidationException.
                 See https://docs.aws.amazon.com/bedrock/latest/userguide/structured-output.html
@@ -783,7 +830,14 @@ class BedrockModel(Model):
                                         "name": tool_spec["name"],
                                         "description": tool_spec["description"],
                                         "inputSchema": (
-                                            {"json": ensure_strict_json_schema(tool_spec["inputSchema"]["json"])}
+                                            {
+                                                "json": ensure_strict_json_schema(
+                                                    tool_spec["inputSchema"]["json"],
+                                                    require_all_properties=_is_openai_gpt(
+                                                        self.config["model_id"].lower()
+                                                    ),
+                                                )
+                                            }
                                             if self.config.get("strict_tools")
                                             else tool_spec["inputSchema"]
                                         ),
@@ -2021,6 +2075,12 @@ class BedrockModel(Model):
             if cancel_poll is not None:
                 cancel_poll.cancel()
 
+    def _nullable_optional_tool_schemas(self, tool_specs: list[ToolSpec] | None) -> dict[str, dict[str, Any]]:
+        """Original input schemas, by tool name, of the tools whose optional arguments strict mode made nullable."""
+        if not (tool_specs and self.config.get("strict_tools") and _is_openai_gpt(self.config["model_id"].lower())):
+            return {}
+        return {tool_spec["name"]: tool_spec["inputSchema"]["json"] for tool_spec in tool_specs}
+
     def _stream(
         self,
         callback: Callable[..., None],
@@ -2091,13 +2151,14 @@ class BedrockModel(Model):
                 self._tool_result_turn_separation_model_id = model_id
 
             logger.debug("got response from model")
+            nullable_tool_schemas = self._nullable_optional_tool_schemas(tool_specs)
             if streaming:
                 redaction_emitted = False
                 saw_guardrail_trace = False
                 last_stop_reason: str | None = None
                 text_block_open = False
                 try:
-                    for chunk in response["stream"]:
+                    for chunk in _drop_null_optional_tool_args(response["stream"], nullable_tool_schemas):
                         if cancel_signal is not None and cancel_signal.is_set():
                             # Closing from this thread only: botocore's teardown is not safe against a
                             # read in flight, and this thread is the one reading.
@@ -2140,7 +2201,9 @@ class BedrockModel(Model):
                         callback(event)
 
             else:
-                for event in self.convert_non_streaming_to_streaming(response):
+                for event in _drop_null_optional_tool_args(
+                    self.convert_non_streaming_to_streaming(response), nullable_tool_schemas
+                ):
                     callback(self._tag_reasoning(event))
 
                 guardrail_data = response.get("trace", {}).get("guardrail")

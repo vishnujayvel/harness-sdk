@@ -14,6 +14,9 @@ from typing import Any
 
 logger = logging.getLogger(__name__)
 
+# Keywords that describe a property rather than constrain its value, kept on the outer node when it is made nullable.
+_ANNOTATION_KEYS = frozenset({"title", "description", "default"})
+
 
 def ensure_strict_json_schema(
     schema: dict[str, Any],
@@ -24,13 +27,16 @@ def ensure_strict_json_schema(
 
     Creates a deep copy of the schema and recursively:
     1. Adds ``"additionalProperties": false`` to all ``object`` types that do not already define it
-    2. Optionally adds all properties to the ``required`` array (needed for OpenAI)
+    2. Optionally adds all properties to the ``required`` array (needed for OpenAI), making each property that was
+       optional nullable so the model can still leave it unset
     3. Handles ``$defs``, ``definitions``, ``anyOf``, ``allOf``, ``items``, and ``$ref``
 
     Args:
         schema: The JSON schema to process. A deep copy is made internally so the original is not mutated.
-        require_all_properties: If True, set ``required`` to include all property keys. OpenAI strict mode
-            requires this; Bedrock and Anthropic do not.
+        require_all_properties: If True, set ``required`` to include all property keys and make each property that
+            was optional accept ``null``. OpenAI strict mode requires this, including OpenAI models on Bedrock;
+            Anthropic models do not. Pass the model's tool input through ``drop_null_optional_arguments`` to turn
+            those nulls back into omitted arguments.
 
     Returns:
         A new schema dict with strict-mode constraints applied.
@@ -69,7 +75,7 @@ def _apply_strict(
     properties = schema.get("properties")
     if isinstance(properties, dict):
         if require_all_properties:
-            schema["required"] = list(properties.keys())
+            _require_all_properties(schema, properties)
 
         for prop_schema in properties.values():
             if isinstance(prop_schema, dict):
@@ -113,6 +119,89 @@ def _apply_strict(
             schema.update(merged)
             # Re-apply strict to the inlined schema
             _apply_strict(schema, root=root, require_all_properties=require_all_properties)
+
+
+def _require_all_properties(schema: dict[str, Any], properties: dict[str, Any]) -> None:
+    """List every property as required, making each one that was optional nullable."""
+    required = set(schema.get("required", []))
+    for name, prop_schema in properties.items():
+        if name not in required and isinstance(prop_schema, dict):
+            properties[name] = _make_nullable(prop_schema)
+    schema["required"] = list(properties.keys())
+
+
+def _make_nullable(schema: dict[str, Any]) -> dict[str, Any]:
+    """Wrap a property schema so it also accepts ``null``, keeping its annotations on the outer node."""
+    if _accepts_null(schema):
+        return schema
+    inner = {key: value for key, value in schema.items() if key not in _ANNOTATION_KEYS}
+    annotations = {key: value for key, value in schema.items() if key in _ANNOTATION_KEYS}
+    return {"anyOf": [inner, {"type": "null"}], **annotations}
+
+
+def _accepts_null(schema: dict[str, Any]) -> bool:
+    """Whether a schema node explicitly allows ``null`` through its type or an ``anyOf`` variant."""
+    schema_type = schema.get("type")
+    if schema_type == "null" or (isinstance(schema_type, list) and "null" in schema_type):
+        return True
+    any_of = schema.get("anyOf")
+    return isinstance(any_of, list) and any(isinstance(variant, dict) and _accepts_null(variant) for variant in any_of)
+
+
+def drop_null_optional_arguments(value: Any, schema: dict[str, Any]) -> Any:
+    """Remove ``null`` values that a model sent for optional properties made nullable by ``require_all_properties``.
+
+    A property is dropped only when it is absent from the original schema's ``required`` list and the original
+    property schema does not itself accept ``null``, so the tool sees the argument as omitted and applies its default.
+
+    Args:
+        value: The tool input the model produced.
+        schema: The original (untransformed) tool input schema.
+
+    Returns:
+        A copy of ``value`` without those nulls.
+    """
+    return _drop_nulls(value, schema, root=schema)
+
+
+def _drop_nulls(value: Any, schema: dict[str, Any], *, root: dict[str, Any]) -> Any:
+    node = _schema_for_value(value, schema, root)
+    if isinstance(value, list):
+        items = node.get("items")
+        return [_drop_nulls(item, items, root=root) for item in value] if isinstance(items, dict) else value
+
+    properties = node.get("properties")
+    if not isinstance(value, dict) or not isinstance(properties, dict):
+        return value
+
+    required = set(node.get("required", []))
+    return {
+        key: _drop_nulls(item, properties[key], root=root) if isinstance(properties.get(key), dict) else item
+        for key, item in value.items()
+        if not _is_unset_optional(key, item, properties, required)
+    }
+
+
+def _is_unset_optional(key: str, item: Any, properties: dict[str, Any], required: set[str]) -> bool:
+    prop_schema = properties.get(key)
+    return item is None and key not in required and isinstance(prop_schema, dict) and not _accepts_null(prop_schema)
+
+
+def _schema_for_value(value: Any, schema: dict[str, Any], root: dict[str, Any]) -> dict[str, Any]:
+    """Follow ``$ref`` and pick the ``anyOf`` variant that describes ``value``'s container shape."""
+    ref = schema.get("$ref")
+    if isinstance(ref, str):
+        schema = {**(_resolve_ref(root, ref) or {}), **{key: item for key, item in schema.items() if key != "$ref"}}
+
+    shape_key = "items" if isinstance(value, list) else "properties"
+    any_of = schema.get("anyOf")
+    for variant in any_of if isinstance(any_of, list) else []:
+        if not isinstance(variant, dict):
+            continue
+        resolved = _schema_for_value(value, variant, root)
+        if shape_key in resolved:
+            return resolved
+    return schema
 
 
 def _resolve_ref(root: dict[str, Any], ref: str) -> dict[str, Any] | None:

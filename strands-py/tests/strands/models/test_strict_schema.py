@@ -1,4 +1,4 @@
-from strands.models._strict_schema import ensure_strict_json_schema
+from strands.models._strict_schema import drop_null_optional_arguments, ensure_strict_json_schema
 
 
 def test_basic_object():
@@ -300,3 +300,141 @@ def test_ref_with_missing_path_is_ignored():
     assert result["additionalProperties"] is False
     # $ref stays because resolution failed
     assert "$ref" in result["properties"]["item"]
+
+
+def test_require_all_properties_makes_optional_properties_nullable():
+    schema = {
+        "type": "object",
+        "properties": {
+            "query": {"type": "string", "description": "what to find"},
+            "max_results": {"type": "integer", "description": "how many", "default": 5, "minimum": 1},
+        },
+        "required": ["query"],
+    }
+
+    result = ensure_strict_json_schema(schema, require_all_properties=True)
+
+    assert result == {
+        "type": "object",
+        "properties": {
+            "query": {"type": "string", "description": "what to find"},
+            "max_results": {
+                "anyOf": [{"type": "integer", "minimum": 1}, {"type": "null"}],
+                "description": "how many",
+                "default": 5,
+            },
+        },
+        "required": ["query", "max_results"],
+        "additionalProperties": False,
+    }
+
+
+def test_require_all_properties_keeps_properties_that_already_accept_null():
+    optional_by_anyof = {"anyOf": [{"type": "string"}, {"type": "null"}], "default": None}
+    optional_by_type_list = {"type": ["string", "null"]}
+    schema = {
+        "type": "object",
+        "properties": {"a": optional_by_anyof, "b": optional_by_type_list},
+    }
+
+    result = ensure_strict_json_schema(schema, require_all_properties=True)
+
+    assert result["properties"] == {"a": optional_by_anyof, "b": optional_by_type_list}
+    assert result["required"] == ["a", "b"]
+
+
+def test_require_all_properties_makes_nested_optional_properties_nullable():
+    schema = {
+        "type": "object",
+        "properties": {"options": {"$ref": "#/$defs/Options"}},
+        "required": ["options"],
+        "$defs": {
+            "Options": {
+                "type": "object",
+                "properties": {"limit": {"type": "integer", "default": 5}},
+            }
+        },
+    }
+
+    result = ensure_strict_json_schema(schema, require_all_properties=True)
+
+    assert result["properties"] == {"options": {"$ref": "#/$defs/Options"}}
+    assert result["$defs"]["Options"] == {
+        "type": "object",
+        "properties": {"limit": {"anyOf": [{"type": "integer"}, {"type": "null"}], "default": 5}},
+        "required": ["limit"],
+        "additionalProperties": False,
+    }
+
+
+def test_require_all_properties_is_idempotent():
+    schema = {"type": "object", "properties": {"a": {"type": "string"}}}
+
+    once = ensure_strict_json_schema(schema, require_all_properties=True)
+
+    assert ensure_strict_json_schema(once, require_all_properties=True) == once
+
+
+def test_drop_null_optional_arguments_drops_unset_optional_arguments():
+    schema = {
+        "type": "object",
+        "properties": {"query": {"type": "string"}, "max_results": {"type": "integer", "default": 5}},
+        "required": ["query"],
+    }
+
+    assert drop_null_optional_arguments({"query": "q", "max_results": None}, schema) == {"query": "q"}
+    assert drop_null_optional_arguments({"query": "q", "max_results": 3}, schema) == {"query": "q", "max_results": 3}
+
+
+def test_drop_null_optional_arguments_keeps_nulls_the_original_schema_allows():
+    schema = {
+        "type": "object",
+        "properties": {
+            "required_field": {"type": "string"},
+            "nullable_field": {"anyOf": [{"type": "string"}, {"type": "null"}], "default": None},
+        },
+        "required": ["required_field"],
+    }
+    tool_input = {"required_field": None, "nullable_field": None, "unknown_field": None}
+
+    assert drop_null_optional_arguments(tool_input, schema) == tool_input
+
+
+def test_drop_null_optional_arguments_follows_refs_items_and_optional_objects():
+    schema = {
+        "type": "object",
+        "properties": {
+            "options": {"$ref": "#/$defs/Options"},
+            "filters": {"type": "array", "items": {"$ref": "#/$defs/Filter"}},
+            "maybe_options": {"anyOf": [{"$ref": "#/$defs/Options"}, {"type": "null"}], "default": None},
+        },
+        "required": ["options", "filters"],
+        "$defs": {
+            "Options": {"type": "object", "properties": {"limit": {"type": "integer", "default": 5}}},
+            "Filter": {
+                "type": "object",
+                "properties": {"field": {"type": "string"}, "value": {"type": "string", "default": ""}},
+                "required": ["field"],
+            },
+        },
+    }
+    tool_input = {
+        "options": {"limit": None},
+        "filters": [{"field": "a", "value": None}, {"field": "b", "value": "x"}],
+        "maybe_options": {"limit": None},
+    }
+
+    assert drop_null_optional_arguments(tool_input, schema) == {
+        "options": {},
+        "filters": [{"field": "a"}, {"field": "b", "value": "x"}],
+        "maybe_options": {},
+    }
+
+
+def test_drop_null_optional_arguments_does_not_mutate_input():
+    schema = {"type": "object", "properties": {"a": {"type": "string"}}}
+    tool_input = {"a": None}
+
+    drop_null_optional_arguments(tool_input, schema)
+
+    assert tool_input == {"a": None}

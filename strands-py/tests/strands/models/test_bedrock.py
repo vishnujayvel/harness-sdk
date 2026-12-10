@@ -1007,6 +1007,175 @@ def test_format_request_strict_tools_applies_to_all_tools(bedrock_client, model_
             assert tool["toolSpec"]["inputSchema"]["json"]["additionalProperties"] is False
 
 
+_OPTIONAL_PARAM_TOOL_SPEC: ToolSpec = {
+    "name": "search",
+    "description": "Search",
+    "inputSchema": {
+        "json": {
+            "type": "object",
+            "properties": {
+                "query": {"type": "string"},
+                "max_results": {"type": "integer", "default": 5},
+            },
+            "required": ["query"],
+        }
+    },
+}
+
+
+def _optional_param_tool_use_stream(tool_input):
+    return [
+        {"messageStart": {"role": "assistant"}},
+        {
+            "contentBlockStart": {
+                "contentBlockIndex": 0,
+                "start": {"toolUse": {"toolUseId": "t1", "name": "search"}},
+            }
+        },
+        {"contentBlockDelta": {"contentBlockIndex": 0, "delta": {"toolUse": {"input": tool_input[:10]}}}},
+        {"contentBlockDelta": {"contentBlockIndex": 0, "delta": {"toolUse": {"input": tool_input[10:]}}}},
+        {"contentBlockStop": {"contentBlockIndex": 0}},
+        {"messageStop": {"stopReason": "tool_use"}},
+    ]
+
+
+@pytest.mark.parametrize("model_id", ["us.openai.gpt-6.2-sol", "openai.gpt-6.1-terra"])
+def test_format_request_strict_tools_openai_gpt_requires_optional_params_as_nullable(
+    bedrock_client, model_id, messages
+):
+    model = BedrockModel(model_id=model_id, strict_tools=True)
+
+    request = model.format_request(messages, tool_specs=[_OPTIONAL_PARAM_TOOL_SPEC])
+
+    assert request["toolConfig"]["tools"][0]["toolSpec"]["inputSchema"]["json"] == {
+        "type": "object",
+        "properties": {
+            "query": {"type": "string"},
+            "max_results": {"anyOf": [{"type": "integer"}, {"type": "null"}], "default": 5},
+        },
+        "required": ["query", "max_results"],
+        "additionalProperties": False,
+    }
+
+
+@pytest.mark.parametrize("model_id", ["us.anthropic.claude-haiku-4-5", "openai.gpt-oss-120b-1:0"])
+def test_format_request_strict_tools_keeps_optional_params_optional_for_other_models(
+    bedrock_client, model_id, messages
+):
+    model = BedrockModel(model_id=model_id, strict_tools=True)
+
+    request = model.format_request(messages, tool_specs=[_OPTIONAL_PARAM_TOOL_SPEC])
+
+    tool_schema = request["toolConfig"]["tools"][0]["toolSpec"]["inputSchema"]["json"]
+    assert tool_schema["required"] == ["query"]
+    assert tool_schema["properties"]["max_results"] == {"type": "integer", "default": 5}
+
+
+@pytest.mark.asyncio
+async def test_stream_strict_tools_openai_gpt_drops_null_optional_args(bedrock_client, alist, messages):
+    bedrock_client.converse_stream.return_value = {
+        "stream": _optional_param_tool_use_stream('{"query": "cats", "max_results": null}')
+    }
+    model = BedrockModel(model_id="us.openai.gpt-6.2-sol", strict_tools=True)
+
+    events = await alist(model.stream(messages, tool_specs=[_OPTIONAL_PARAM_TOOL_SPEC]))
+
+    assert events[1:4] == [
+        {
+            "contentBlockStart": {
+                "contentBlockIndex": 0,
+                "start": {"toolUse": {"toolUseId": "t1", "name": "search"}},
+            }
+        },
+        {"contentBlockDelta": {"contentBlockIndex": 0, "delta": {"toolUse": {"input": '{"query": "cats"}'}}}},
+        {"contentBlockStop": {"contentBlockIndex": 0}},
+    ]
+
+
+@pytest.mark.asyncio
+async def test_stream_strict_tools_openai_gpt_keeps_unparseable_tool_input(bedrock_client, alist, messages):
+    bedrock_client.converse_stream.return_value = {"stream": _optional_param_tool_use_stream('{"query": "cats", "max')}
+    model = BedrockModel(model_id="us.openai.gpt-6.2-sol", strict_tools=True)
+
+    events = await alist(model.stream(messages, tool_specs=[_OPTIONAL_PARAM_TOOL_SPEC]))
+
+    assert events[2] == {
+        "contentBlockDelta": {"contentBlockIndex": 0, "delta": {"toolUse": {"input": '{"query": "cats", "max'}}}
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("model_id", "strict_tools"),
+    [("us.openai.gpt-6.2-sol", False), ("us.anthropic.claude-haiku-4-5", True)],
+)
+async def test_stream_passes_tool_input_through_unless_strict_openai_gpt(
+    bedrock_client, alist, messages, model_id, strict_tools
+):
+    stream = _optional_param_tool_use_stream('{"query": "cats", "max_results": null}')
+    bedrock_client.converse_stream.return_value = {"stream": list(stream)}
+    model = BedrockModel(model_id=model_id, strict_tools=strict_tools)
+
+    events = await alist(model.stream(messages, tool_specs=[_OPTIONAL_PARAM_TOOL_SPEC]))
+
+    assert events == stream
+
+
+@pytest.mark.asyncio
+async def test_stream_strict_tools_openai_gpt_drops_null_optional_args_without_streaming(
+    bedrock_client, alist, messages
+):
+    bedrock_client.converse.return_value = {
+        "output": {
+            "message": {
+                "role": "assistant",
+                "content": [
+                    {"toolUse": {"toolUseId": "t1", "name": "search", "input": {"query": "cats", "max_results": None}}}
+                ],
+            }
+        },
+        "stopReason": "tool_use",
+    }
+    model = BedrockModel(model_id="us.openai.gpt-6.2-sol", strict_tools=True, streaming=False)
+
+    events = await alist(model.stream(messages, tool_specs=[_OPTIONAL_PARAM_TOOL_SPEC]))
+
+    assert {"contentBlockDelta": {"delta": {"toolUse": {"input": '{"query": "cats"}'}}}} in events
+    assert sum("contentBlockDelta" in event for event in events) == 1
+
+
+@pytest.mark.asyncio
+async def test_agent_strict_tools_openai_gpt_tool_gets_default_for_unset_optional_param(bedrock_client):
+    received = {}
+
+    @strands.tool
+    def search(query: str, max_results: int = 5) -> str:
+        """Search.
+
+        Args:
+            query: What to look for.
+            max_results: How many results to return.
+        """
+        received.update(query=query, max_results=max_results)
+        return "found"
+
+    last_turn = [
+        {"messageStart": {"role": "assistant"}},
+        {"contentBlockDelta": {"contentBlockIndex": 0, "delta": {"text": "Done."}}},
+        {"contentBlockStop": {"contentBlockIndex": 0}},
+        {"messageStop": {"stopReason": "end_turn"}},
+    ]
+    turns = iter([_optional_param_tool_use_stream('{"query": "cats", "max_results": null}'), last_turn])
+    bedrock_client.converse_stream.side_effect = lambda **_: {"stream": iter(next(turns))}
+    agent = strands.Agent(
+        model=BedrockModel(model_id="us.openai.gpt-6.2-sol", strict_tools=True), tools=[search], callback_handler=None
+    )
+
+    await agent.invoke_async("Find cats.")
+
+    assert received == {"query": "cats", "max_results": 5}
+
+
 def test_format_request_tool_choice_auto(model, messages, model_id, tool_spec):
     tool_choice = {"auto": {}}
     tru_request = model.format_request(messages, [tool_spec], tool_choice=tool_choice)
