@@ -5,6 +5,7 @@ import { Buffer } from 'buffer'
 import { StringDecoder } from 'string_decoder'
 import type { BashOutput } from './types.js'
 import { BashTimeoutError, BashSessionError } from './types.js'
+import { signalTree } from '../../sandbox/stream-process.js'
 
 const bashInputSchema = z.object({
   mode: z
@@ -37,20 +38,24 @@ class BashSession {
     }
 
     try {
-      this._process = spawn('bash', [], {
+      const proc = spawn('bash', [], {
+        // Own process group on POSIX, so stop() reaches the command's children, not only bash.
+        detached: process.platform !== 'win32',
         cwd: process.cwd(),
         env: { ...process.env, PS1: '', PS2: '' },
       })
+      this._process = proc
 
-      if (!this._process.stdin || !this._process.stdout || !this._process.stderr) {
+      if (!proc.stdin || !proc.stdout || !proc.stderr) {
         throw new BashSessionError('Failed to create bash process streams')
       }
 
       this._started = true
       activeSessions.add(this)
 
-      // Handle unexpected process exits
-      this._process.on('close', () => {
+      // A stopped session's bash can close after a new one has started; only reset for our own process.
+      proc.on('close', () => {
+        if (this._process !== proc) return
         this._process = null
         this._started = false
       })
@@ -60,11 +65,24 @@ class BashSession {
   }
 
   /**
-   * Stops the bash process.
+   * Stops the bash process and every process it started.
+   *
+   * @param force - Send SIGKILL right away, for when the host exits before a delayed SIGKILL could run.
    */
-  stop(): void {
-    if (this._process) {
-      this._process.kill()
+  stop(force = false): void {
+    const proc = this._process
+    if (proc) {
+      if (force) {
+        signalTree(proc, 'SIGKILL')
+      } else {
+        // Unconditional: the group can outlive bash's own close.
+        signalTree(proc, 'SIGTERM')
+        pendingKills.add(proc)
+        setTimeout(() => {
+          pendingKills.delete(proc)
+          signalTree(proc, 'SIGKILL')
+        }, 1000).unref()
+      }
       this._process = null
       this._started = false
     }
@@ -77,9 +95,11 @@ class BashSession {
   async run(command: string, timeout?: number): Promise<BashOutput> {
     this.start()
 
-    if (!this._process || !this._process.stdin || !this._process.stdout || !this._process.stderr) {
+    const proc = this._process
+    if (!proc || !proc.stdin || !proc.stdout || !proc.stderr) {
       throw new BashSessionError('Bash session not properly initialized')
     }
+    const { stdout, stderr, stdin } = proc
 
     const effectiveTimeout = timeout ?? this._timeout
     const stdoutDecoder = new StringDecoder('utf8')
@@ -90,10 +110,6 @@ class BashSession {
     let isTimedOut = false
 
     return new Promise<BashOutput>((resolve, reject) => {
-      const stdout = this._process!.stdout!
-      const stderr = this._process!.stderr!
-      const stdin = this._process!.stdin!
-
       // Handlers for stdout
       const onStdoutData = (chunk: unknown): void => {
         const data = stdoutDecoder.write(Buffer.from(chunk as Parameters<typeof Buffer.from>[0]))
@@ -142,11 +158,8 @@ class BashSession {
         }
         stdout.off('data', onStdoutData)
         stderr.off('data', onStderrData)
-        // Check if process still exists before removing listeners
-        if (this._process) {
-          this._process.off('close', onClose)
-          this._process.off('error', onError)
-        }
+        proc.off('close', onClose)
+        proc.off('error', onError)
       }
 
       // Set up timeout
@@ -160,8 +173,8 @@ class BashSession {
       // Attach listeners
       stdout.on('data', onStdoutData)
       stderr.on('data', onStderrData)
-      this._process!.on('close', onClose)
-      this._process!.on('error', onError)
+      proc.on('close', onClose)
+      proc.on('error', onError)
 
       // Send command with sentinel
       try {
@@ -194,30 +207,41 @@ const sessionFinalizer = new FinalizationRegistry<BashSession>((session) => {
 })
 
 /**
- * Clean up all active bash sessions.
+ * Stopped bash processes still waiting for their delayed SIGKILL, which an exiting host would skip.
  */
-function cleanupAllSessions(): void {
+const pendingKills = new Set<ChildProcess>()
+
+/**
+ * Clean up all active bash sessions.
+ *
+ * @param force - SIGKILL right away, including processes still waiting for a delayed SIGKILL.
+ */
+function cleanupAllSessions(force: boolean): void {
   for (const session of activeSessions) {
-    session.stop()
+    session.stop(force)
   }
   activeSessions.clear()
+  if (!force) return
+  for (const proc of pendingKills) signalTree(proc, 'SIGKILL')
+  pendingKills.clear()
 }
 
 // Register cleanup handlers for process exit
 process.on('beforeExit', () => {
   // beforeExit fires when event loop is empty but process is still alive
   // This is our chance to clean up bash processes before they prevent exit
-  cleanupAllSessions()
+  cleanupAllSessions(false)
 })
-process.on('exit', cleanupAllSessions)
+// The host exits right after these handlers, before a delayed SIGKILL could run.
+process.on('exit', () => cleanupAllSessions(true))
 process.on('SIGINT', () => {
-  cleanupAllSessions()
+  cleanupAllSessions(true)
   /* c8 ignore next */
   process.exit(0)
 })
 /* c8 ignore start */
 process.on('SIGTERM', () => {
-  cleanupAllSessions()
+  cleanupAllSessions(true)
   process.exit(0)
 })
 /* c8 ignore stop */

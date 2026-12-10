@@ -200,8 +200,12 @@ export async function* streamProcess(
   }
 }
 
-/** Signal the child's process group on POSIX; Windows has no process groups, so only the child. */
-function signalTree(proc: ChildProcess, signal: 'SIGTERM' | 'SIGKILL'): void {
+/**
+ * Signal the child's process group on POSIX; Windows has no process groups, so only the child.
+ *
+ * @internal
+ */
+export function signalTree(proc: ChildProcess, signal: 'SIGTERM' | 'SIGKILL'): void {
   // No pid means the spawn failed. `proc.kill` could then signal this process's own group.
   if (proc.pid === undefined) return
   if (process.platform === 'win32') {

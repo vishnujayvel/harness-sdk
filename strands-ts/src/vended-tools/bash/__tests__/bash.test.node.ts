@@ -3,7 +3,9 @@ import { bash, BashTimeoutError, BashSessionError, type BashOutput } from '../in
 import type { ToolContext } from '../../../index.js'
 import { StateStore } from '../../../state-store.js'
 import { createMockAgent } from '../../../__fixtures__/agent-helpers.js'
-import { realpathSync } from 'fs'
+import { mkdtempSync, readFileSync, realpathSync, rmSync } from 'fs'
+import { tmpdir } from 'os'
+import { join } from 'path'
 import * as childProcess from 'child_process'
 import { PassThrough } from 'stream'
 import { Buffer } from 'buffer'
@@ -34,9 +36,48 @@ describe.skipIf(process.platform === 'win32')('bash tool', () => {
     return { state: agent.appState, context }
   }
 
+  const tempDirs: string[] = []
+  const pidFiles: string[] = []
+
   afterEach(() => {
     vi.restoreAllMocks()
+    for (const file of pidFiles.splice(0)) {
+      try {
+        process.kill(Number(readFileSync(file, 'utf8')), 'SIGKILL')
+      } catch {
+        // Already gone, or the command never wrote its pid.
+      }
+    }
+    for (const dir of tempDirs.splice(0)) rmSync(dir, { recursive: true, force: true })
   })
+
+  // A killed orphan can stay a zombie until init reaps it, and signal 0 still reaches a zombie.
+  const isAlive = (pid: number): boolean => {
+    try {
+      process.kill(pid, 0)
+    } catch {
+      return false
+    }
+    const state = childProcess.spawnSync('ps', ['-o', 'stat=', '-p', String(pid)], { encoding: 'utf8' }).stdout
+    return state.trim() !== '' && !state.trim().startsWith('Z')
+  }
+
+  const waitForExit = async (pid: number, ms: number): Promise<boolean> => {
+    const deadline = Date.now() + ms
+    while (Date.now() < deadline) {
+      if (!isAlive(pid)) return true
+      await new Promise((resolve) => setTimeout(resolve, 50))
+    }
+    return !isAlive(pid)
+  }
+
+  const pidFile = (): string => {
+    const dir = mkdtempSync(join(tmpdir(), 'bash-tool-'))
+    tempDirs.push(dir)
+    const file = join(dir, 'pid')
+    pidFiles.push(file)
+    return file
+  }
 
   describe('input validation', () => {
     it('accepts valid execute command', async () => {
@@ -115,6 +156,34 @@ describe.skipIf(process.platform === 'win32')('bash tool', () => {
       // Verify the variable is gone after restart
       const result = await bash.invoke({ mode: 'execute', command: 'echo "${TEST_VAR:-empty}"' }, context)
       expect((result as BashOutput).output.trim()).toBe('empty')
+    })
+
+    it('kills background jobs of the old session on restart', async () => {
+      const { context } = createFreshContext()
+      const file = pidFile()
+
+      await bash.invoke({ mode: 'execute', command: `sleep 30 > /dev/null 2>&1 & echo $! > ${file}` }, context)
+      const pid = Number(readFileSync(file, 'utf8'))
+      expect(isAlive(pid)).toBe(true)
+
+      await bash.invoke({ mode: 'restart' }, context)
+
+      expect(await waitForExit(pid, 5000)).toBe(true)
+    })
+
+    it('kills a background job that ignores SIGTERM and writes nowhere on restart', async () => {
+      const { context } = createFreshContext()
+      const file = pidFile()
+
+      await bash.invoke(
+        { mode: 'execute', command: `(trap '' TERM; exec sleep 30) > /dev/null 2>&1 & echo $! > ${file}` },
+        context
+      )
+      const pid = Number(readFileSync(file, 'utf8'))
+
+      await bash.invoke({ mode: 'restart' }, context)
+
+      expect(await waitForExit(pid, 5000)).toBe(true)
     })
 
     it('persists environment variables between calls', async () => {
@@ -267,6 +336,46 @@ describe.skipIf(process.platform === 'win32')('bash tool', () => {
       await expect(
         bash.invoke({ mode: 'execute', command: 'while true; do echo "spam"; done', timeout: 0.1 }, context)
       ).rejects.toThrow(BashTimeoutError)
+    })
+
+    it('kills the timed-out command and its descendants, not only bash', async () => {
+      const { context } = createFreshContext()
+      const file = pidFile()
+
+      await expect(
+        bash.invoke({ mode: 'execute', command: `sleep 30 & echo $! > ${file}; wait`, timeout: 0.5 }, context)
+      ).rejects.toThrow(BashTimeoutError)
+
+      const pid = Number(readFileSync(file, 'utf8'))
+      expect(await waitForExit(pid, 5000)).toBe(true)
+    })
+
+    it('keeps the new session when the timed-out bash closes late', async () => {
+      const { context } = createFreshContext()
+
+      await expect(bash.invoke({ mode: 'execute', command: 'sleep 10', timeout: 0.2 }, context)).rejects.toThrow(
+        BashTimeoutError
+      )
+      const first = await bash.invoke({ mode: 'execute', command: 'echo $$' }, context)
+      await new Promise((resolve) => setTimeout(resolve, 200))
+      const second = await bash.invoke({ mode: 'execute', command: 'echo $$' }, context)
+
+      expect((second as BashOutput).output).toBe((first as BashOutput).output)
+    })
+
+    it('kills a descendant that ignores SIGTERM', async () => {
+      const { context } = createFreshContext()
+      const file = pidFile()
+
+      await expect(
+        bash.invoke(
+          { mode: 'execute', command: `(trap '' TERM; exec sleep 30) & echo $! > ${file}; wait`, timeout: 0.5 },
+          context
+        )
+      ).rejects.toThrow(BashTimeoutError)
+
+      const pid = Number(readFileSync(file, 'utf8'))
+      expect(await waitForExit(pid, 5000)).toBe(true)
     })
   })
 
@@ -497,6 +606,38 @@ describe.skipIf(process.platform === 'win32')('bash tool', () => {
       // Session should be cleaned up
       const result = await bash.invoke({ mode: 'execute', command: 'echo "after exit"' }, context)
       expect((result as BashOutput).output).toContain('after exit')
+    })
+
+    it('kills a background job that ignores SIGTERM when the host exits', async () => {
+      const { context } = createFreshContext()
+      const file = pidFile()
+
+      await bash.invoke(
+        { mode: 'execute', command: `(trap '' TERM; exec sleep 30) > /dev/null 2>&1 & echo $! > ${file}` },
+        context
+      )
+      const pid = Number(readFileSync(file, 'utf8'))
+
+      process.emit('exit', 0)
+
+      // Well inside the 1 s SIGTERM grace, so only an immediate SIGKILL passes.
+      expect(await waitForExit(pid, 500)).toBe(true)
+    })
+
+    it('kills an old session background job that ignores SIGTERM when the host exits after a restart', async () => {
+      const { context } = createFreshContext()
+      const file = pidFile()
+
+      await bash.invoke(
+        { mode: 'execute', command: `(trap '' TERM; exec sleep 30) > /dev/null 2>&1 & echo $! > ${file}` },
+        context
+      )
+      const pid = Number(readFileSync(file, 'utf8'))
+      await bash.invoke({ mode: 'restart' }, context)
+
+      process.emit('exit', 0)
+
+      expect(await waitForExit(pid, 500)).toBe(true)
     })
 
     it('cleans up on SIGINT', async () => {
