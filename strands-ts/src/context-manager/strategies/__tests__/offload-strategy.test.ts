@@ -25,6 +25,8 @@ import { MockMessageModel } from '../../../__fixtures__/mock-message-model.js'
 import type { Agent } from '../../../agent/agent.js'
 import type { ContextState } from '../../types.js'
 import { withDefaultLocale } from '../../../__fixtures__/locale-helpers.js'
+import { Archive } from '../../archive.js'
+import { InMemoryStorage } from '../../../storage/in-memory-storage.js'
 import {
   makeContext as makeBaseContext,
   makeToolResultMessage,
@@ -1636,5 +1638,30 @@ describe('message-level offload alternation repair on error', () => {
       expect(messages[index]!.role).not.toBe(messages[index + 1]!.role)
     }
     expect(messages.map((message) => message.role)).toEqual(['user', 'assistant', 'user', 'assistant', 'user'])
+  })
+})
+
+// Guards against one agent's offloaded content landing in another agent's archive (#6323).
+describe('a strategy shared by several agents', () => {
+  it.each([
+    ['truncate a block', () => Offload.truncate('toolResults', { previewTokens: 10 }).when({ blockThreshold: 50 })],
+    ['drop whole messages', () => Offload.drop('*').when({ preserveRecent: 1 })],
+    ['truncate whole messages', () => Offload.truncate('*', { previewTokens: 10 }).when({ preserveRecent: 1 })],
+    ['summarize whole messages', () => Offload.summarize('*').when({ preserveRecent: 1 })],
+  ])("writes nothing to another agent's archive when this agent has none (%s)", async (_, makeStrategy) => {
+    const strategy = makeStrategy()
+    const otherArchive = new Archive(new InMemoryStorage(), 'session', 'other-agent')
+    strategy.init?.(createMockAgent(), otherArchive)
+    const messages = [
+      new Message({ role: 'user', content: [new TextBlock('task')] }),
+      new Message({ role: 'assistant', content: [new TextBlock('calling')] }),
+      makeToolResultMessage('SECRET ' + 'payload '.repeat(500)),
+      new Message({ role: 'assistant', content: [new TextBlock('done')] }),
+      new Message({ role: 'user', content: [new TextBlock('next')] }),
+    ]
+
+    expect(await strategy.apply(makeContext(messages))).toBe(true)
+
+    expect(await otherArchive.list()).toEqual([])
   })
 })

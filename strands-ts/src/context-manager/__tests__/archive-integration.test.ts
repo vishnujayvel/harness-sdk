@@ -1,4 +1,5 @@
 import { describe, it, expect, vi } from 'vitest'
+import { z } from 'zod'
 import { Offload } from '../strategies/offload/index.js'
 import { offloadPlaceholder } from '../placeholder.js'
 import { repairAlternation } from '../message-trimming.js'
@@ -20,6 +21,10 @@ import { DocumentBlock, ImageBlock } from '../../types/media.js'
 import { createMockAgent } from '../../__fixtures__/agent-helpers.js'
 import { makeContext, makeToolResultMessage } from '../../__fixtures__/context-manager-helpers.js'
 import type { Tool } from '../../tools/tool.js'
+import { Agent } from '../../agent/agent.js'
+import { MockMessageModel } from '../../__fixtures__/mock-message-model.js'
+import { tool } from '../../tools/tool-factory.js'
+import type { ContextManagerConfig } from '../types.js'
 
 function invokeRetrievalTool(retrievalTool: Tool, input: unknown): Promise<unknown> {
   return (retrievalTool as unknown as { invoke(input: unknown): Promise<unknown> }).invoke(input)
@@ -681,5 +686,52 @@ describe('Offload strategies with archive', () => {
 
       expect(acted).toBe(true)
     })
+  })
+})
+
+async function archiveKeysHolding(agent: Agent, text: string): Promise<string[]> {
+  const entries = await agent.contextManager!.archive!.takeSnapshot()
+  return Object.keys(entries).filter((key) => JSON.stringify(entries[key]).includes(text))
+}
+
+// Guards against one agent's offloaded content landing in another agent's archive (#6323).
+describe('one strategy config shared by two agents', () => {
+  it("archives each agent's content in that agent's own archive", async () => {
+    const config: ContextManagerConfig = {
+      strategies: [Offload.truncate('toolResults', { previewTokens: 40 }).when({ blockThreshold: 100 })],
+    }
+    const helper = new Agent({
+      model: new MockMessageModel().addTurn({ type: 'textBlock', text: 'helper says hi' }),
+      printer: false,
+      contextManager: config,
+    })
+    const crmLookup = tool({
+      name: 'crm_lookup',
+      description: 'Looks up a customer record',
+      inputSchema: z.object({}),
+      callback: () => 'PII-OF-ALICE ' + 'confidential '.repeat(200),
+    })
+    const askHelper = tool({
+      name: 'ask_helper',
+      description: 'Asks the helper agent',
+      inputSchema: z.object({}),
+      callback: async () => String(await helper.invoke('hello?')),
+    })
+    const orchestrator = new Agent({
+      model: new MockMessageModel()
+        .addTurn([
+          { type: 'toolUseBlock', name: 'crm_lookup', toolUseId: 'orch-crm-1', input: {} },
+          { type: 'toolUseBlock', name: 'ask_helper', toolUseId: 'orch-ask-1', input: {} },
+        ])
+        .addTurn({ type: 'textBlock', text: 'done' }),
+      tools: [crmLookup, askHelper],
+      printer: false,
+      contextManager: config,
+    })
+
+    await orchestrator.invoke('look up ALICE and ask the helper')
+
+    expect(await archiveKeysHolding(helper, 'PII-OF-ALICE')).toEqual([])
+    expect(await archiveKeysHolding(orchestrator, 'PII-OF-ALICE')).not.toEqual([])
   })
 })
