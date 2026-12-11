@@ -773,7 +773,7 @@ describe('Model', () => {
         expect(firstBlockIndex).toBe(secondDeltaIndex - 1)
       })
 
-      it('leaves a pending tool use intact', async () => {
+      it('splits signed reasoning under a pending tool use and keeps the trailing reasoning', async () => {
         const provider = new TestModelProvider(async function* () {
           yield { type: 'modelMessageStartEvent', role: 'assistant' }
           yield {
@@ -789,13 +789,97 @@ describe('Model', () => {
           yield { type: 'modelMessageStopEvent', stopReason: 'toolUse' }
         })
 
-        const { result } = await collectGenerator(provider.streamAggregated(userMessages))
+        const { items, result } = await collectGenerator(provider.streamAggregated(userMessages))
 
-        // Trailing reasoning under a pending tool use is dropped; see #6856
-        expect(result.message.content).toEqual([
+        const expected = [
           new ReasoningBlock({ text: 'first', signature: 'SIG1' }),
           new ToolUseBlock({ name: 'test', toolUseId: 'tool-1', input: { value: 1 } }),
-        ])
+          new ReasoningBlock({ text: 'second' }),
+        ]
+        expect(result.message.content).toEqual(expected)
+        expect(items.filter((item) => !isModelStreamEvent(item))).toEqual(expected)
+      })
+    })
+
+    describe('when content streams under a pending tool use', () => {
+      const userMessages = [new Message({ role: 'user', content: [new TextBlock('Hi')] })]
+
+      it('emits text and reasoning as their own blocks after the tool use', async () => {
+        const provider = new TestModelProvider(async function* () {
+          yield { type: 'modelMessageStartEvent', role: 'assistant' }
+          yield {
+            type: 'modelContentBlockStartEvent',
+            start: { type: 'toolUseStart', name: 'test', toolUseId: 'tool-1' },
+          }
+          yield { type: 'modelContentBlockDeltaEvent', delta: { type: 'toolUseInputDelta', input: '{}' } }
+          yield { type: 'modelContentBlockDeltaEvent', delta: { type: 'textDelta', text: 'Checking' } }
+          yield { type: 'modelContentBlockDeltaEvent', delta: { type: 'reasoningContentDelta', text: 'think' } }
+          yield { type: 'modelContentBlockDeltaEvent', delta: { type: 'reasoningContentDelta', signature: 'SIG' } }
+          yield { type: 'modelContentBlockStopEvent' }
+          yield { type: 'modelMessageStopEvent', stopReason: 'toolUse' }
+        })
+
+        const { items, result } = await collectGenerator(provider.streamAggregated(userMessages))
+
+        const expected = [
+          new ToolUseBlock({ name: 'test', toolUseId: 'tool-1', input: {} }),
+          new TextBlock('Checking'),
+          new ReasoningBlock({ text: 'think', signature: 'SIG' }),
+        ]
+        expect(result.message.content).toEqual(expected)
+        expect(items.filter((item) => !isModelStreamEvent(item))).toEqual(expected)
+      })
+
+      it('emits cited text as a citations block after the tool use', async () => {
+        const citation = {
+          location: { type: 'web' as const, url: 'https://a.com' },
+          source: 'https://a.com',
+          sourceContent: [],
+          title: 'A',
+        }
+        const provider = new TestModelProvider(async function* () {
+          yield { type: 'modelMessageStartEvent', role: 'assistant' }
+          yield {
+            type: 'modelContentBlockStartEvent',
+            start: { type: 'toolUseStart', name: 'test', toolUseId: 'tool-1' },
+          }
+          yield { type: 'modelContentBlockDeltaEvent', delta: { type: 'toolUseInputDelta', input: '{}' } }
+          yield { type: 'modelContentBlockDeltaEvent', delta: { type: 'textDelta', text: 'Hello' } }
+          yield {
+            type: 'modelContentBlockDeltaEvent',
+            delta: { type: 'citationsDelta', citations: [citation], content: [] },
+          }
+          yield { type: 'modelContentBlockStopEvent' }
+          yield { type: 'modelMessageStopEvent', stopReason: 'toolUse' }
+        })
+
+        const { items, result } = await collectGenerator(provider.streamAggregated(userMessages))
+
+        const expected = [
+          new ToolUseBlock({ name: 'test', toolUseId: 'tool-1', input: {} }),
+          new CitationsBlock({ citations: [citation], content: [{ text: 'Hello' }] }),
+        ]
+        expect(result.message.content).toEqual(expected)
+        expect(items.filter((item) => !isModelStreamEvent(item))).toEqual(expected)
+      })
+
+      it('emits only the tool use when nothing else streamed under it', async () => {
+        const provider = new TestModelProvider(async function* () {
+          yield { type: 'modelMessageStartEvent', role: 'assistant' }
+          yield {
+            type: 'modelContentBlockStartEvent',
+            start: { type: 'toolUseStart', name: 'test', toolUseId: 'tool-1' },
+          }
+          yield { type: 'modelContentBlockDeltaEvent', delta: { type: 'toolUseInputDelta', input: '{}' } }
+          yield { type: 'modelContentBlockStopEvent' }
+          yield { type: 'modelMessageStopEvent', stopReason: 'toolUse' }
+        })
+
+        const { items, result } = await collectGenerator(provider.streamAggregated(userMessages))
+
+        const expected = [new ToolUseBlock({ name: 'test', toolUseId: 'tool-1', input: {} })]
+        expect(result.message.content).toEqual(expected)
+        expect(items.filter((item) => !isModelStreamEvent(item))).toEqual(expected)
       })
     })
 

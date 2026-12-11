@@ -615,6 +615,47 @@ export abstract class Model<T extends BaseModelConfig = BaseModelConfig> {
       let redactionMessage: string | undefined = undefined
       let toolInputParseError: SyntaxError | undefined = undefined
 
+      const takeToolUseBlock = (): ToolUseBlock => {
+        const block = new ToolUseBlock({
+          name: toolName,
+          toolUseId: toolUseId,
+          input: accumulatedToolInput ? JSON.parse(accumulatedToolInput) : {},
+          ...(toolReasoningSignature && { reasoningSignature: toolReasoningSignature }),
+        })
+        toolUseId = ''
+        toolName = ''
+        toolReasoningSignature = ''
+        return block
+      }
+      const takeReasoningBlock = (): ReasoningBlock => {
+        const block = new ReasoningBlock({ ...accumulatedReasoning })
+        accumulatedReasoning = {}
+        return block
+      }
+      const takeTextBlock = (): TextBlock | CitationsBlock => {
+        const block = accumulatedCitations.hasData()
+          ? new CitationsBlock({
+              citations: accumulatedCitations.citations,
+              // Citations deltas that ground already-streamed text carry no content of their own.
+              content:
+                accumulatedCitations.content.length > 0
+                  ? accumulatedCitations.content
+                  : accumulatedText
+                    ? [{ text: accumulatedText }]
+                    : [],
+            })
+          : new TextBlock(accumulatedText)
+        accumulatedText = ''
+        accumulatedCitations.reset()
+        return block
+      }
+      const hasReasoning = (): boolean => Object.keys(accumulatedReasoning).length > 0
+      // Text and reasoning streamed under a pending tool use become their own blocks after it.
+      const takeBlocksUnderToolUse = (): ContentBlock[] => [
+        ...(accumulatedText || accumulatedCitations.hasData() ? [takeTextBlock()] : []),
+        ...(hasReasoning() ? [takeReasoningBlock()] : []),
+      ]
+
       for await (const event_data of this.stream(messages, options)) {
         const event = this._convert_to_class_event(event_data)
 
@@ -625,8 +666,7 @@ export abstract class Model<T extends BaseModelConfig = BaseModelConfig> {
           accumulatedReasoning.signature !== undefined &&
           (event.delta.text || event.delta.redactedContent)
         ) {
-          const block = new ReasoningBlock({ ...accumulatedReasoning })
-          accumulatedReasoning = {}
+          const block = takeReasoningBlock()
           contentBlocks.push(block)
           yield block
         }
@@ -674,48 +714,21 @@ export abstract class Model<T extends BaseModelConfig = BaseModelConfig> {
           }
 
           case 'modelContentBlockStopEvent': {
-            // Finalize and emit complete ContentBlock
-            let block: ContentBlock
+            // Finalize and emit complete ContentBlocks
+            let blocks: ContentBlock[] = []
             try {
-              if (toolUseId) {
-                block = new ToolUseBlock({
-                  name: toolName,
-                  toolUseId: toolUseId,
-                  input: accumulatedToolInput ? JSON.parse(accumulatedToolInput) : {},
-                  ...(toolReasoningSignature && { reasoningSignature: toolReasoningSignature }),
-                })
-                toolUseId = '' // Reset
-                toolName = ''
-                toolReasoningSignature = ''
-              } else if (Object.keys(accumulatedReasoning).length > 0) {
-                block = new ReasoningBlock({
-                  ...accumulatedReasoning,
-                })
-                accumulatedReasoning = {} // Reset after creating reasoning block
-              } else if (accumulatedCitations.hasData()) {
-                block = new CitationsBlock({
-                  citations: accumulatedCitations.citations,
-                  // Citations deltas that ground already-streamed text carry no content of their own.
-                  content:
-                    accumulatedCitations.content.length > 0
-                      ? accumulatedCitations.content
-                      : accumulatedText
-                        ? [{ text: accumulatedText }]
-                        : [],
-                })
-                accumulatedText = ''
-                accumulatedCitations.reset()
-              } else {
-                block = new TextBlock(accumulatedText)
-                accumulatedText = ''
-              }
-              contentBlocks.push(block)
-              yield block
+              blocks = toolUseId
+                ? [takeToolUseBlock(), ...takeBlocksUnderToolUse()]
+                : [hasReasoning() ? takeReasoningBlock() : takeTextBlock()]
             } catch (e: unknown) {
               if (e instanceof SyntaxError) {
                 logger.error('unable to parse tool input JSON', e)
                 toolInputParseError = e
               }
+            }
+            for (const block of blocks) {
+              contentBlocks.push(block)
+              yield block
             }
             break
           }
