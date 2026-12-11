@@ -174,6 +174,10 @@ impl ProactiveCompression {
 ///     }
 /// }
 /// ```
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` is not a conversation manager",
+    note = "implement `ConversationManager` for this type, or, if it is the `Result` of a constructor such as `SlidingWindowConversationManager::new(..)`, add `?` to unwrap it"
+)]
 #[async_trait]
 pub trait ConversationManager: Send + Sync + 'static {
     /// A stable identifier, also the plugin name.

@@ -8,7 +8,7 @@ The TS test suites (`strands-ts/src/**/__tests__`, `harness-ts/test`) at the pin
 - Each test keeps the snake_case form of the TS `it(...)` title. Where a `describe` nests, prefix with the describe stem only when needed to disambiguate.
 - Cross-module behaviour (agent loop with tools, hooks and plugins) goes in `strands/tests/`.
 - `strands::testing` (public module) ships the fixtures that integration tests and downstream crates use.
-- Compile-fail tests for the macros use `trybuild` under `strands/tests/ui/`.
+- Compile-fail tests use `trybuild`: the macros under `strands/tests/ui/`, trait diagnostics under `strands/tests/ui_conversation_manager/`.
 - Live provider tests are `#[ignore]`, named `live_*`, and skip with a message when their credentials are missing. They live in `tests/live_bedrock.rs`, `live_anthropic.rs`, `live_openai.rs`, `live_bedrock_mantle.rs` and `live_interventions.rs`. Bedrock and Mantle use the default AWS credential chain (for example `AWS_PROFILE` and `AWS_REGION`); Anthropic and OpenAI read `ANTHROPIC_API_KEY` and `OPENAI_API_KEY`. Set the variables for the providers you want and run:
   `ANTHROPIC_API_KEY=... OPENAI_API_KEY=... cargo test -p strands --all-features -- --ignored live_`
 - Tests that need a feature carry `#[cfg(feature = "...")]`: the provider tests (`bedrock`, `anthropic`, `openai`, `mantle`), the MCP client tests (`mcp`, against the in-process and stdio servers in `tests/support/mcp_server.rs`), the exported-span and provider-setup telemetry tests (`otel`, through an in-memory exporter) and the Cedar tests (`cedar`). `--all-features` runs them all; `--no-default-features` checks the crate without any.

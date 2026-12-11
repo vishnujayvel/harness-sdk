@@ -1,0 +1,81 @@
+error[E0277]: `std::result::Result<SlidingWindowConversationManager, strands::Error>` is not a conversation manager
+ --> tests/ui_conversation_manager/manager_result_without_question_mark.rs:8:51
+  |
+8 |     let _ = Agent::builder().conversation_manager(manager);
+  |                              -------------------- ^^^^^^^ the trait `ConversationManager` is not implemented for `std::result::Result<SlidingWindowConversationManager, strands::Error>`
+  |                              |
+  |                              required by a bound introduced by this call
+  |
+  = note: implement `ConversationManager` for this type, or, if it is the `Result` of a constructor such as `SlidingWindowConversationManager::new(..)`, add `?` to unwrap it
+help: the following other types implement trait `ConversationManager`
+ --> src/conversation_manager/mod.rs
+  |
+  | impl<M: ConversationManager + ?Sized> ConversationManager for Arc<M> {
+  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `Arc<M>`
+  |
+ ::: src/conversation_manager/null_conversation_manager.rs
+  |
+  | impl ConversationManager for NullConversationManager {
+  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `NullConversationManager`
+  |
+ ::: src/conversation_manager/sliding_window_conversation_manager.rs
+  |
+  | impl ConversationManager for SlidingWindowConversationManager {
+  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `SlidingWindowConversationManager`
+  |
+ ::: src/conversation_manager/summarizing_conversation_manager.rs
+  |
+  | impl ConversationManager for SummarizingConversationManager {
+  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `SummarizingConversationManager`
+note: required by a bound in `AgentBuilder::<S>::conversation_manager`
+ --> src/agent/config.rs
+  |
+  | #[derive(Default, bon::Builder)]
+...
+  |     #[builder(with = |manager: impl ConversationManager| Arc::new(manager) as Arc<dyn ConversationManager>)]
+  |                                     ^^^^^^^^^^^^^^^^^^^ required by this bound in `AgentBuilder::<S>::conversation_manager`
+  |     pub conversation_manager: Option<Arc<dyn ConversationManager>>,
+  |
+
+error[E0277]: `std::result::Result<SlidingWindowConversationManager, strands::Error>` is not a conversation manager
+  --> tests/ui_conversation_manager/manager_result_without_question_mark.rs:9:51
+   |
+ 9 |       let _ = Agent::builder().conversation_manager(Arc::new(SlidingWindowConversationManager::new(
+   |  ______________________________--------------------_^
+   | |                              |
+   | |                              required by a bound introduced by this call
+10 | |         SlidingWindowConversationManagerConfig::default(),
+11 | |     )));
+   | |______^ the trait `ConversationManager` is not implemented for `std::result::Result<SlidingWindowConversationManager, strands::Error>`
+   |
+   = note: implement `ConversationManager` for this type, or, if it is the `Result` of a constructor such as `SlidingWindowConversationManager::new(..)`, add `?` to unwrap it
+help: the following other types implement trait `ConversationManager`
+  --> src/conversation_manager/mod.rs
+   |
+   | impl<M: ConversationManager + ?Sized> ConversationManager for Arc<M> {
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `Arc<M>`
+   |
+  ::: src/conversation_manager/null_conversation_manager.rs
+   |
+   | impl ConversationManager for NullConversationManager {
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `NullConversationManager`
+   |
+  ::: src/conversation_manager/sliding_window_conversation_manager.rs
+   |
+   | impl ConversationManager for SlidingWindowConversationManager {
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `SlidingWindowConversationManager`
+   |
+  ::: src/conversation_manager/summarizing_conversation_manager.rs
+   |
+   | impl ConversationManager for SummarizingConversationManager {
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `SummarizingConversationManager`
+   = note: required for `Arc<std::result::Result<SlidingWindowConversationManager, strands::Error>>` to implement `ConversationManager`
+note: required by a bound in `AgentBuilder::<S>::conversation_manager`
+  --> src/agent/config.rs
+   |
+   | #[derive(Default, bon::Builder)]
+...
+   |     #[builder(with = |manager: impl ConversationManager| Arc::new(manager) as Arc<dyn ConversationManager>)]
+   |                                     ^^^^^^^^^^^^^^^^^^^ required by this bound in `AgentBuilder::<S>::conversation_manager`
+   |     pub conversation_manager: Option<Arc<dyn ConversationManager>>,
+   |
