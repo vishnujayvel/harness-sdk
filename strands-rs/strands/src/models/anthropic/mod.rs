@@ -665,7 +665,9 @@ fn translate_error(error: AttemptError) -> Error {
             tracing::debug!("throttled | error_message=<{message}>");
             ModelThrottledError::new(message).with_source(error).into()
         }
-        AttemptError::Http(error) if error.is_network() => ModelNetworkError::new(message).with_source(error).into(),
+        AttemptError::Http(error) if error.is_network() => ModelNetworkError::new(error.network_message())
+            .with_source(error)
+            .into(),
         AttemptError::Http(error) => ModelError::new(message).with_source(error).into(),
         AttemptError::Sdk(error) => error,
     }

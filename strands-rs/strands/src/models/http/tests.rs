@@ -179,6 +179,39 @@ async fn retries_a_dropped_connection_and_reports_a_connection_error() {
     assert_eq!(sleeper.delays().len(), 2);
 }
 
+#[tokio::test]
+async fn names_the_url_of_a_refused_connection_without_credentials_or_query() {
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let sleeper = Arc::new(RecordingSleeper::default());
+    let transport = raw_transport(&format!("http://user:secret@127.0.0.1:{port}/v1"), &sleeper);
+
+    let error = transport
+        .post(
+            "/chat/completions?api-key=secret#part",
+            &json!({"a": 1}),
+            &HeaderMap::new(),
+        )
+        .await
+        .unwrap_err();
+
+    assert_eq!(error.kind(), HttpErrorKind::Connection);
+    assert_eq!(error.message(), "Connection error.");
+    assert_eq!(
+        error.network_message(),
+        format!("Connection error. URL: http://127.0.0.1:{port}/v1/chat/completions")
+    );
+}
+
+#[test]
+fn gives_the_sdk_message_alone_when_the_url_is_unknown() {
+    assert_eq!(HttpError::connection("reset").network_message(), "Connection error.");
+    assert_eq!(HttpError::timeout().network_message(), "Request timed out.");
+}
+
 // Paused time advances whenever the runtime idles on the socket, so only a server that never
 // answers gives a deterministic outcome.
 #[tokio::test(start_paused = true)]

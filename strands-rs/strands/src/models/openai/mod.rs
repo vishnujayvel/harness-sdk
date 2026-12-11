@@ -710,7 +710,9 @@ fn translate_error(failure: StreamFailure) -> Error {
         None => {}
     }
     match failure {
-        StreamFailure::Http(error) if error.is_network() => ModelNetworkError::new(message).with_source(error).into(),
+        StreamFailure::Http(error) if error.is_network() => ModelNetworkError::new(error.network_message())
+            .with_source(error)
+            .into(),
         StreamFailure::Http(error) => ModelError::new(message).with_source(error).into(),
         StreamFailure::Response(error) => ModelError::new(message).with_source(error).into(),
         StreamFailure::Aborted => ModelError::new(message).into(),

@@ -14,7 +14,8 @@
 //!   JSON response.
 //! - [`HttpError`] carries what a provider maps to SDK errors: the HTTP status, the decoded error
 //!   body and the SDK's error message text (`"<status> <body>"`, `"Connection error."`,
-//!   `"Request timed out."`).
+//!   `"Request timed out."`). A provider's `ModelNetworkError` adds the URL a connection error
+//!   was sent to ([`HttpError::network_message`]).
 //!
 //! The module knows nothing about a provider's endpoints, headers or event payloads. A provider
 //! builds an [`HttpTransport`] with its base URL and default headers (authentication, API
@@ -187,6 +188,21 @@ impl HttpError {
         self.kind
     }
 
+    /// The message a provider gives the `ModelNetworkError` it maps this error to: the SDK message,
+    /// then the URL the request was sent to, when known. Classify on [`HttpError::message`] instead,
+    /// so that words in the URL are never read as part of the error.
+    pub(crate) fn network_message(&self) -> String {
+        let url = self
+            .source
+            .as_deref()
+            .and_then(|source| source.downcast_ref::<reqwest::Error>())
+            .and_then(reqwest::Error::url);
+        match url {
+            Some(url) => format!("{} URL: {}", self.message, without_secrets(url)),
+            None => self.message.clone(),
+        }
+    }
+
     /// The HTTP status, for an error response.
     pub(crate) fn status_code(&self) -> Option<u16> {
         match self.kind {
@@ -219,6 +235,17 @@ impl HttpError {
     pub(crate) fn is_network(&self) -> bool {
         matches!(self.kind, HttpErrorKind::Connection | HttpErrorKind::Timeout)
     }
+}
+
+/// A copy of `url` for an error message, without its credentials, query or fragment, which may
+/// hold keys. The source error keeps the full URL.
+fn without_secrets(url: &reqwest::Url) -> reqwest::Url {
+    let mut url = url.clone();
+    let _ = url.set_password(None);
+    let _ = url.set_username("");
+    url.set_query(None);
+    url.set_fragment(None);
+    url
 }
 
 /// The SDK's `APIError.makeMessage`: `"<status> <message>"`, where the message is the payload's

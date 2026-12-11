@@ -292,8 +292,34 @@ async fn maps_a_dropped_connection_to_model_network_error_after_retries() {
     let sleeper = Arc::new(RecordingSleeper::default());
     let error = collect_error(&retrying_model(&server, &sleeper, OpenAIApi::Responses), hi()).await;
     assert!(matches!(error, Error::ModelNetwork(_)), "{error:?}");
-    assert_eq!(error.to_string(), "Connection error.");
+    assert_eq!(
+        error.to_string(),
+        format!("Connection error. URL: {}/responses", server.url())
+    );
     assert_eq!(server.requests().len(), 3);
+}
+
+#[tokio::test]
+async fn classifies_a_dropped_connection_by_its_message_not_its_url() {
+    let server = MockServer::start(vec![MockResponse::Drop]).await;
+    let transport = HttpTransport::new(HttpTransportConfig {
+        base_url: format!("{}/rate_limit_exceeded", server.url()),
+        default_headers: header_map([("authorization", "Bearer sk-test")]).unwrap(),
+        max_retries: 0,
+        timeout: DEFAULT_TIMEOUT,
+        error_payload: ErrorPayload::ErrorField,
+    })
+    .unwrap();
+    let model = OpenAIModel::from_parts(
+        OpenAIApi::Chat,
+        OpenAIModelConfig::builder().model_id("gpt-5.4-mini").build(),
+        Arc::new(HttpOpenAIClient::with_transport(transport, None)),
+    );
+
+    let error = collect_error(&model, hi()).await;
+
+    assert!(matches!(error, Error::ModelNetwork(_)), "{error:?}");
+    assert!(error.to_string().contains("rate_limit_exceeded"), "{error}");
 }
 
 #[tokio::test]
