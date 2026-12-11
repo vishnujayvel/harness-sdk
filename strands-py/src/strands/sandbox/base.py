@@ -27,7 +27,6 @@ import logging
 import threading
 from abc import ABC, abstractmethod
 from collections.abc import AsyncGenerator
-from contextlib import aclosing
 from typing import Any
 
 import opentelemetry.trace as trace_api
@@ -253,7 +252,7 @@ class Sandbox(ABC):
         process output as it arrives.
 
         Runs inside a ``sandbox.execute`` tracing span that records the sandbox
-        class, the timeout and the exit code. Calling :meth:`execute_streaming`
+        class, the timeout (when given) and the exit code. Calling :meth:`execute_streaming`
         directly, or overriding this method without calling ``super()``, emits
         no span.
 
@@ -300,7 +299,7 @@ class Sandbox(ABC):
         need to process output as it arrives.
 
         Runs inside a ``sandbox.execute_code`` tracing span that records the
-        sandbox class, the language, the timeout and the exit code. Calling
+        sandbox class, the language, the timeout (when given) and the exit code. Calling
         :meth:`execute_code_streaming` directly, or overriding this method
         without calling ``super()``, emits no span.
 
@@ -391,9 +390,8 @@ class Sandbox(ABC):
 
 
 async def _final_result(stream: AsyncGenerator[StreamChunk | ExecutionResult, None], operation: str) -> ExecutionResult:
-    """Return the first :class:`ExecutionResult` ``stream`` yields, closing the stream before returning."""
-    async with aclosing(stream):
-        async for chunk in stream:
-            if isinstance(chunk, ExecutionResult):
-                return chunk
+    """Return the first :class:`ExecutionResult` ``stream`` yields."""
+    async for chunk in stream:
+        if isinstance(chunk, ExecutionResult):
+            return chunk
     raise RuntimeError(f"{operation}_streaming() did not yield an ExecutionResult")

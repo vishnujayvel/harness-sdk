@@ -2440,7 +2440,7 @@ def test_start_sandbox_execution_span(mock_tracer):
             "gen_ai.system": "strands-agents",
             "sandbox.type": "DockerSandbox",
             "sandbox.language": "python3",
-            "sandbox.timeout": 30,
+            "sandbox.timeout": 30.0,
         }
     )
     mock_span.add_event.assert_not_called()

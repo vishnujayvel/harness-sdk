@@ -1341,7 +1341,7 @@ class Tracer:
         if language is not None:
             attributes["sandbox.language"] = language
         if timeout is not None:
-            attributes["sandbox.timeout"] = timeout
+            attributes["sandbox.timeout"] = float(timeout)
         return self._start_span(f"sandbox.{operation}", attributes=attributes)
 
     def end_sandbox_execution_span(
