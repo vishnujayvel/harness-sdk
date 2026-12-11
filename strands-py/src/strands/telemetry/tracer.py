@@ -1315,6 +1315,58 @@ class Tracer:
 
         self._end_span(span, attributes, error)
 
+    def start_sandbox_execution_span(
+        self,
+        operation: str,
+        sandbox_type: str,
+        language: str | None = None,
+        timeout: float | None = None,
+    ) -> Span:
+        """Start a span for a sandbox command or code execution.
+
+        The command and code are not recorded: the enclosing tool span already carries the tool input,
+        and the raw text can hold secrets.
+
+        Args:
+            operation: ``"execute"`` for a shell command or ``"execute_code"`` for interpreted code.
+            sandbox_type: The sandbox class name, such as ``"DockerSandbox"``.
+            language: The interpreter for code execution.
+            timeout: The execution time limit in seconds, if one was given.
+
+        Returns:
+            The created span.
+        """
+        attributes: dict[str, AttributeValue] = self._get_common_attributes(operation_name=f"sandbox.{operation}")
+        attributes["sandbox.type"] = sandbox_type
+        if language is not None:
+            attributes["sandbox.code.language"] = language
+        if timeout is not None:
+            attributes["sandbox.timeout"] = timeout
+        return self._start_span(f"sandbox.{operation}", attributes=attributes)
+
+    def end_sandbox_execution_span(
+        self,
+        span: Span,
+        exit_code: int | None = None,
+        error: Exception | None = None,
+    ) -> None:
+        """End a sandbox execution span.
+
+        A non-zero exit code leaves the span status OK: the sandbox ran the command, and the exit code
+        is the command's own outcome.
+
+        Args:
+            span: The span to end.
+            exit_code: The process exit code, when the execution finished.
+            error: The exception the execution raised, such as a timeout.
+        """
+        attributes: dict[str, AttributeValue] = {}
+        if exit_code is not None:
+            attributes["process.exit.code"] = exit_code
+        if error is not None:
+            attributes["error.type"] = type(error).__name__
+        self._end_span(span, attributes, error)
+
     def _get_common_attributes(
         self,
         operation_name: str,

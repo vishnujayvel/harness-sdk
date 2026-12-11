@@ -29,7 +29,11 @@ from abc import ABC, abstractmethod
 from collections.abc import AsyncGenerator
 from typing import Any
 
+import opentelemetry.trace as trace_api
+
+from ..telemetry.tracer import get_tracer
 from ..types.tools import AgentTool
+from .errors import SandboxAbortError
 from .types import ExecutionResult, FileInfo, StreamChunk
 
 logger = logging.getLogger(__name__)
@@ -269,10 +273,8 @@ class Sandbox(ABC):
         # Forwarded only when given, so an override without ``**kwargs`` still serves callers that never cancel.
         if cancel_signal is not None:
             kwargs["cancel_signal"] = cancel_signal
-        async for chunk in self.execute_streaming(command, timeout=timeout, cwd=cwd, env=env, **kwargs):
-            if isinstance(chunk, ExecutionResult):
-                return chunk
-        raise RuntimeError("execute_streaming() did not yield an ExecutionResult")
+        stream = self.execute_streaming(command, timeout=timeout, cwd=cwd, env=env, **kwargs)
+        return await self._traced_result("execute", stream, language=None, timeout=timeout)
 
     async def execute_code(
         self,
@@ -313,10 +315,34 @@ class Sandbox(ABC):
         """
         if cancel_signal is not None:
             kwargs["cancel_signal"] = cancel_signal
-        async for chunk in self.execute_code_streaming(code, language, timeout=timeout, cwd=cwd, env=env, **kwargs):
-            if isinstance(chunk, ExecutionResult):
-                return chunk
-        raise RuntimeError("execute_code_streaming() did not yield an ExecutionResult")
+        stream = self.execute_code_streaming(code, language, timeout=timeout, cwd=cwd, env=env, **kwargs)
+        return await self._traced_result("execute_code", stream, language=language, timeout=timeout)
+
+    async def _traced_result(
+        self,
+        operation: str,
+        stream: AsyncGenerator[StreamChunk | ExecutionResult, None],
+        *,
+        language: str | None,
+        timeout: float | None,
+    ) -> ExecutionResult:
+        """Consume ``stream`` to its final result inside a ``sandbox.<operation>`` span."""
+        tracer = get_tracer()
+        span = tracer.start_sandbox_execution_span(operation, type(self).__name__, language=language, timeout=timeout)
+        try:
+            with trace_api.use_span(span, end_on_exit=False, record_exception=False, set_status_on_exception=False):
+                result = await _final_result(stream, operation)
+        except SandboxAbortError as e:
+            tracer.end_span_with_cancellation(span, e)
+            raise
+        except Exception as e:
+            tracer.end_sandbox_execution_span(span, error=e)
+            raise
+        except BaseException as e:
+            tracer.end_span_with_cancellation(span, e)
+            raise
+        tracer.end_sandbox_execution_span(span, exit_code=result.exit_code)
+        return result
 
     # ---- Text convenience methods ----
 
@@ -351,3 +377,11 @@ class Sandbox(ABC):
             **kwargs: Additional keyword arguments passed to :meth:`write_file`.
         """
         await self.write_file(path, content.encode(encoding), **kwargs)
+
+
+async def _final_result(stream: AsyncGenerator[StreamChunk | ExecutionResult, None], operation: str) -> ExecutionResult:
+    """Return the first :class:`ExecutionResult` ``stream`` yields."""
+    async for chunk in stream:
+        if isinstance(chunk, ExecutionResult):
+            return chunk
+    raise RuntimeError(f"{operation}_streaming() did not yield an ExecutionResult")
