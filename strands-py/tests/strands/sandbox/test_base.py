@@ -1,6 +1,7 @@
 """Tests for the spans Sandbox.execute and Sandbox.execute_code emit."""
 
 import asyncio
+import sys
 from collections.abc import AsyncGenerator, Iterator
 from typing import Any
 from unittest import mock
@@ -13,7 +14,8 @@ from opentelemetry.trace import StatusCode
 
 from strands.sandbox import ExecutionResult, Sandbox, StreamChunk
 from strands.sandbox.errors import SandboxAbortError, SandboxTimeoutError
-from strands.types.tools import AgentTool
+from strands.sandbox.posix_shell import PosixShellSandbox
+from strands.sandbox.stream_process import _stream_process
 
 
 class _ScriptedSandbox(Sandbox):
@@ -22,6 +24,7 @@ class _ScriptedSandbox(Sandbox):
     def __init__(self, outcome: ExecutionResult | BaseException | None = None, inner_tracer: Any = None) -> None:
         self.outcome = outcome if outcome is not None else ExecutionResult(exit_code=0, stdout="hi\n", stderr="")
         self.inner_tracer = inner_tracer
+        self.closed = False
 
     async def _run(self) -> AsyncGenerator[StreamChunk | ExecutionResult, None]:
         if self.inner_tracer is not None:
@@ -30,20 +33,25 @@ class _ScriptedSandbox(Sandbox):
         yield StreamChunk("hi\n")
         if isinstance(self.outcome, BaseException):
             raise self.outcome
-        if isinstance(self.outcome, ExecutionResult):
-            yield self.outcome
+        yield self.outcome
 
     async def execute_streaming(
         self, command: str, **kwargs: Any
     ) -> AsyncGenerator[StreamChunk | ExecutionResult, None]:
-        async for chunk in self._run():
-            yield chunk
+        try:
+            async for chunk in self._run():
+                yield chunk
+        finally:
+            self.closed = True
 
     async def execute_code_streaming(
         self, code: str, language: str, **kwargs: Any
     ) -> AsyncGenerator[StreamChunk | ExecutionResult, None]:
-        async for chunk in self._run():
-            yield chunk
+        try:
+            async for chunk in self._run():
+                yield chunk
+        finally:
+            self.closed = True
 
     async def read_file(self, path: str, **kwargs: Any) -> bytes:
         raise NotImplementedError
@@ -57,15 +65,37 @@ class _ScriptedSandbox(Sandbox):
     async def list_files(self, path: str, **kwargs: Any) -> list[Any]:
         raise NotImplementedError
 
-    def get_tools(self) -> list[AgentTool]:
-        return []
-
 
 class _NoResultSandbox(_ScriptedSandbox):
     """Ends its stream without an ExecutionResult."""
 
     async def _run(self) -> AsyncGenerator[StreamChunk | ExecutionResult, None]:
         yield StreamChunk("partial")
+
+
+class _LocalShellSandbox(PosixShellSandbox):
+    """Runs commands in a local ``sh``."""
+
+    async def execute_streaming(
+        self, command: str, **kwargs: Any
+    ) -> AsyncGenerator[StreamChunk | ExecutionResult, None]:
+        async for chunk in _stream_process("sh", ["-c", command]):
+            yield chunk
+
+
+async def _run_execute(sandbox: Sandbox) -> ExecutionResult:
+    return await sandbox.execute("echo hi", timeout=30)
+
+
+async def _run_execute_code(sandbox: Sandbox) -> ExecutionResult:
+    return await sandbox.execute_code("print('hi')", "python3", timeout=30)
+
+
+_OPERATIONS = pytest.mark.parametrize(
+    ("run", "span_name"),
+    [(_run_execute, "sandbox.execute"), (_run_execute_code, "sandbox.execute_code")],
+    ids=["execute", "execute_code"],
+)
 
 
 @pytest.fixture
@@ -92,21 +122,31 @@ def _only_span(exporter: InMemorySpanExporter) -> ReadableSpan:
     return spans[0]
 
 
-@pytest.mark.asyncio
-async def test_execute_emits_span_with_backend_exit_code_and_timeout(exporter: InMemorySpanExporter) -> None:
-    result = await _ScriptedSandbox().execute("echo hi", timeout=30)
+def _common_attributes(operation: str) -> dict[str, Any]:
+    return {
+        "gen_ai.operation.name": operation,
+        "gen_ai.system": "strands-agents",
+        "gen_ai.event.start_time": mock.ANY,
+        "gen_ai.event.end_time": mock.ANY,
+        "sandbox.type": "_ScriptedSandbox",
+    }
 
-    assert result.stdout == "hi\n"
+
+@pytest.mark.asyncio
+async def test_execute_emits_span_with_sandbox_type_timeout_and_exit_code(exporter: InMemorySpanExporter) -> None:
+    sandbox = _ScriptedSandbox()
+
+    tru_result = await sandbox.execute("echo hi", timeout=30)
+
+    assert tru_result == ExecutionResult(exit_code=0, stdout="hi\n", stderr="")
+    assert sandbox.closed
     span = _only_span(exporter)
     assert span.name == "sandbox.execute"
     assert span.status.status_code == StatusCode.OK
-    attributes = dict(span.attributes or {})
-    assert attributes["gen_ai.operation.name"] == "sandbox.execute"
-    assert attributes["sandbox.type"] == "_ScriptedSandbox"
-    assert attributes["sandbox.timeout"] == 30
-    assert attributes["process.exit.code"] == 0
-    assert "sandbox.code.language" not in attributes
-    assert "error.type" not in attributes
+    tru_attributes = dict(span.attributes or {})
+    exp_attributes = {**_common_attributes("sandbox.execute"), "sandbox.timeout": 30, "process.exit.code": 0}
+    assert tru_attributes == exp_attributes
+    assert span.events == ()
 
 
 @pytest.mark.asyncio
@@ -115,14 +155,87 @@ async def test_execute_code_emits_span_with_language(exporter: InMemorySpanExpor
 
     span = _only_span(exporter)
     assert span.name == "sandbox.execute_code"
-    attributes = dict(span.attributes or {})
-    assert attributes["gen_ai.operation.name"] == "sandbox.execute_code"
-    assert attributes["sandbox.code.language"] == "python3"
-    assert "sandbox.timeout" not in attributes
+    tru_attributes = dict(span.attributes or {})
+    exp_attributes = {
+        **_common_attributes("sandbox.execute_code"),
+        "sandbox.language": "python3",
+        "process.exit.code": 0,
+    }
+    assert tru_attributes == exp_attributes
 
 
 @pytest.mark.asyncio
-async def test_span_does_not_record_command_or_output(exporter: InMemorySpanExporter) -> None:
+async def test_execute_nonzero_exit_code_keeps_status_ok(exporter: InMemorySpanExporter) -> None:
+    tru_result = await _ScriptedSandbox(ExecutionResult(exit_code=2, stdout="", stderr="no such file")).execute("ls")
+
+    assert tru_result.exit_code == 2
+    span = _only_span(exporter)
+    assert span.status.status_code == StatusCode.OK
+    assert dict(span.attributes or {})["process.exit.code"] == 2
+
+
+@_OPERATIONS
+@pytest.mark.asyncio
+async def test_operation_timeout_marks_span_error(exporter: InMemorySpanExporter, run: Any, span_name: str) -> None:
+    sandbox = _ScriptedSandbox(SandboxTimeoutError(30, stdout="hi\n"))
+
+    with pytest.raises(SandboxTimeoutError):
+        await run(sandbox)
+
+    span = _only_span(exporter)
+    assert span.name == span_name
+    assert span.status.status_code == StatusCode.ERROR
+    tru_attributes = dict(span.attributes or {})
+    assert tru_attributes["error.type"] == "SandboxTimeoutError"
+    assert "process.exit.code" not in tru_attributes
+    assert [event.name for event in span.events] == ["exception"]
+    assert sandbox.closed
+
+
+@_OPERATIONS
+@pytest.mark.asyncio
+async def test_operation_abort_ends_span_as_cancelled(exporter: InMemorySpanExporter, run: Any, span_name: str) -> None:
+    with pytest.raises(SandboxAbortError):
+        await run(_ScriptedSandbox(SandboxAbortError()))
+
+    span = _only_span(exporter)
+    assert span.status.status_code == StatusCode.UNSET
+    tru_attributes = dict(span.attributes or {})
+    assert tru_attributes["strands.cancellation.type"] == "SandboxAbortError"
+    assert "error.type" not in tru_attributes
+    assert span.events == ()
+
+
+@_OPERATIONS
+@pytest.mark.asyncio
+async def test_operation_task_cancellation_ends_span_as_cancelled(
+    exporter: InMemorySpanExporter, run: Any, span_name: str
+) -> None:
+    with pytest.raises(asyncio.CancelledError):
+        await run(_ScriptedSandbox(asyncio.CancelledError()))
+
+    span = _only_span(exporter)
+    assert span.status.status_code == StatusCode.UNSET
+    assert dict(span.attributes or {})["strands.cancellation.type"] == "CancelledError"
+
+
+@_OPERATIONS
+@pytest.mark.asyncio
+async def test_operation_without_result_marks_span_error(
+    exporter: InMemorySpanExporter, run: Any, span_name: str
+) -> None:
+    with pytest.raises(
+        RuntimeError, match=rf"^{span_name.split('.')[1]}_streaming\(\) did not yield an ExecutionResult$"
+    ):
+        await run(_NoResultSandbox())
+
+    span = _only_span(exporter)
+    assert span.status.status_code == StatusCode.ERROR
+    assert dict(span.attributes or {})["error.type"] == "RuntimeError"
+
+
+@pytest.mark.asyncio
+async def test_execute_span_does_not_record_command_or_output(exporter: InMemorySpanExporter) -> None:
     await _ScriptedSandbox().execute("export TOKEN=s3cret && echo hi")
 
     span = _only_span(exporter)
@@ -132,65 +245,7 @@ async def test_span_does_not_record_command_or_output(exporter: InMemorySpanExpo
 
 
 @pytest.mark.asyncio
-async def test_nonzero_exit_code_keeps_status_ok(exporter: InMemorySpanExporter) -> None:
-    result = await _ScriptedSandbox(ExecutionResult(exit_code=2, stdout="", stderr="no such file")).execute("ls x")
-
-    assert result.exit_code == 2
-    span = _only_span(exporter)
-    assert span.status.status_code == StatusCode.OK
-    assert dict(span.attributes or {})["process.exit.code"] == 2
-
-
-@pytest.mark.asyncio
-async def test_timeout_marks_span_error_and_reraises(exporter: InMemorySpanExporter) -> None:
-    with pytest.raises(SandboxTimeoutError):
-        await _ScriptedSandbox(SandboxTimeoutError(5, stdout="hi\n")).execute("sleep 10", timeout=5)
-
-    span = _only_span(exporter)
-    assert span.status.status_code == StatusCode.ERROR
-    attributes = dict(span.attributes or {})
-    assert attributes["error.type"] == "SandboxTimeoutError"
-    assert "process.exit.code" not in attributes
-    assert [event.name for event in span.events] == ["exception"]
-
-
-@pytest.mark.asyncio
-async def test_abort_ends_span_as_cancelled(exporter: InMemorySpanExporter) -> None:
-    with pytest.raises(SandboxAbortError):
-        await _ScriptedSandbox(SandboxAbortError()).execute("sleep 10")
-
-    span = _only_span(exporter)
-    assert span.status.status_code == StatusCode.UNSET
-    attributes = dict(span.attributes or {})
-    assert attributes["strands.cancellation.type"] == "SandboxAbortError"
-    assert "error.type" not in attributes
-    assert span.events == ()
-
-
-@pytest.mark.asyncio
-async def test_task_cancellation_ends_span_as_cancelled(exporter: InMemorySpanExporter) -> None:
-    with pytest.raises(asyncio.CancelledError):
-        await _ScriptedSandbox(asyncio.CancelledError()).execute_code("pass", "python3")
-
-    span = _only_span(exporter)
-    assert span.status.status_code == StatusCode.UNSET
-    assert dict(span.attributes or {})["strands.cancellation.type"] == "CancelledError"
-
-
-@pytest.mark.asyncio
-async def test_stream_without_result_marks_span_error(exporter: InMemorySpanExporter) -> None:
-    with pytest.raises(RuntimeError, match=r"^execute_streaming\(\) did not yield an ExecutionResult$"):
-        await _NoResultSandbox().execute("echo")
-    with pytest.raises(RuntimeError, match=r"^execute_code_streaming\(\) did not yield an ExecutionResult$"):
-        await _NoResultSandbox().execute_code("pass", "python3")
-
-    spans = exporter.get_finished_spans()
-    assert [span.status.status_code for span in spans] == [StatusCode.ERROR, StatusCode.ERROR]
-    assert all(dict(span.attributes or {})["error.type"] == "RuntimeError" for span in spans)
-
-
-@pytest.mark.asyncio
-async def test_span_nests_under_current_span_and_parents_backend_spans(
+async def test_execute_span_nests_under_current_span_and_parents_backend_spans(
     exporter: InMemorySpanExporter, provider: TracerProvider
 ) -> None:
     host = provider.get_tracer("host")
@@ -204,12 +259,30 @@ async def test_span_nests_under_current_span_and_parents_backend_spans(
 
 
 @pytest.mark.asyncio
-async def test_no_span_and_same_result_when_telemetry_disabled(
+async def test_execute_emits_no_span_when_telemetry_disabled(
     exporter: InMemorySpanExporter, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setenv("STRANDS_OTEL_DISABLED", "true")
 
-    result = await _ScriptedSandbox().execute("echo hi")
+    tru_result = await _ScriptedSandbox().execute("echo hi")
 
-    assert result == ExecutionResult(exit_code=0, stdout="hi\n", stderr="")
+    assert tru_result == ExecutionResult(exit_code=0, stdout="hi\n", stderr="")
     assert exporter.get_finished_spans() == ()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX shell required")
+@pytest.mark.asyncio
+async def test_posix_file_operations_emit_one_execute_span_each(exporter: InMemorySpanExporter, tmp_path: Any) -> None:
+    sandbox = _LocalShellSandbox()
+    path = str(tmp_path / "notes.txt")
+
+    await sandbox.write_text(path, "hello")
+    tru_text = await sandbox.read_text(path)
+    tru_names = [entry.name for entry in await sandbox.list_files(str(tmp_path))]
+    await sandbox.remove_file(path)
+
+    assert tru_text == "hello"
+    assert tru_names == ["notes.txt"]
+    tru_spans = [(span.name, dict(span.attributes or {})["sandbox.type"]) for span in exporter.get_finished_spans()]
+    exp_spans = [("sandbox.execute", "_LocalShellSandbox")] * 4
+    assert tru_spans == exp_spans

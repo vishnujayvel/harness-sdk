@@ -2424,6 +2424,67 @@ def test_end_memory_search_span_with_error(mock_span):
     mock_span.end.assert_called_once()
 
 
+def test_start_sandbox_execution_span(mock_tracer):
+    """Test starting a sandbox execution span records the sandbox class, language and timeout."""
+    tracer = Tracer()
+    tracer.tracer = mock_tracer
+    mock_span = mock.MagicMock()
+    mock_tracer.start_span.return_value = mock_span
+
+    tracer.start_sandbox_execution_span("execute_code", "DockerSandbox", language="python3", timeout=30)
+
+    assert mock_tracer.start_span.call_args[1]["name"] == "sandbox.execute_code"
+    mock_span.set_attributes.assert_called_once_with(
+        {
+            "gen_ai.operation.name": "sandbox.execute_code",
+            "gen_ai.system": "strands-agents",
+            "sandbox.type": "DockerSandbox",
+            "sandbox.language": "python3",
+            "sandbox.timeout": 30,
+        }
+    )
+    mock_span.add_event.assert_not_called()
+
+
+def test_start_sandbox_execution_span_without_language_or_timeout(mock_tracer):
+    """Test starting a command execution span leaves out the optional attributes."""
+    tracer = Tracer()
+    tracer.tracer = mock_tracer
+    mock_span = mock.MagicMock()
+    mock_tracer.start_span.return_value = mock_span
+
+    tracer.start_sandbox_execution_span("execute", "SshSandbox")
+
+    assert mock_tracer.start_span.call_args[1]["name"] == "sandbox.execute"
+    mock_span.set_attributes.assert_called_once_with(
+        {"gen_ai.operation.name": "sandbox.execute", "gen_ai.system": "strands-agents", "sandbox.type": "SshSandbox"}
+    )
+
+
+def test_end_sandbox_execution_span_with_exit_code(mock_span):
+    """Test ending a sandbox execution span records the exit code and leaves the status OK."""
+    tracer = Tracer()
+
+    tracer.end_sandbox_execution_span(mock_span, exit_code=1)
+
+    mock_span.set_attributes.assert_called_once_with({"process.exit.code": 1})
+    mock_span.set_status.assert_called_once_with(StatusCode.OK)
+    mock_span.end.assert_called_once()
+
+
+def test_end_sandbox_execution_span_with_error(mock_span):
+    """Test ending a sandbox execution span with an error sets error status without an exit code."""
+    tracer = Tracer()
+    error = TimeoutError("Execution timed out after 5 seconds")
+
+    tracer.end_sandbox_execution_span(mock_span, error=error)
+
+    mock_span.set_attributes.assert_not_called()
+    mock_span.set_status.assert_called_once_with(StatusCode.ERROR, str(error))
+    mock_span.record_exception.assert_called_once_with(error)
+    mock_span.end.assert_called_once()
+
+
 def test_start_memory_add_span(mock_tracer):
     """Test starting a memory add span records content as an event."""
     with mock.patch("strands.telemetry.tracer.trace_api.get_tracer", return_value=mock_tracer):

@@ -1325,13 +1325,13 @@ class Tracer:
         """Start a span for a sandbox command or code execution.
 
         The command and code are not recorded: the enclosing tool span already carries the tool input,
-        and the raw text can hold secrets.
+        and the raw text can hold secrets. An error's message is recorded, as on tool spans.
 
         Args:
             operation: ``"execute"`` for a shell command or ``"execute_code"`` for interpreted code.
             sandbox_type: The sandbox class name, such as ``"DockerSandbox"``.
             language: The interpreter for code execution.
-            timeout: The execution time limit in seconds, if one was given.
+            timeout: The execution time limit in seconds, if one was given; recorded as ``sandbox.timeout``.
 
         Returns:
             The created span.
@@ -1339,7 +1339,7 @@ class Tracer:
         attributes: dict[str, AttributeValue] = self._get_common_attributes(operation_name=f"sandbox.{operation}")
         attributes["sandbox.type"] = sandbox_type
         if language is not None:
-            attributes["sandbox.code.language"] = language
+            attributes["sandbox.language"] = language
         if timeout is not None:
             attributes["sandbox.timeout"] = timeout
         return self._start_span(f"sandbox.{operation}", attributes=attributes)
@@ -1363,8 +1363,6 @@ class Tracer:
         attributes: dict[str, AttributeValue] = {}
         if exit_code is not None:
             attributes["process.exit.code"] = exit_code
-        if error is not None:
-            attributes["error.type"] = type(error).__name__
         self._end_span(span, attributes, error)
 
     def _get_common_attributes(

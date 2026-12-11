@@ -84,7 +84,9 @@ class PosixShellSandbox(Sandbox, ABC):
     Subclasses only need to implement :meth:`execute_streaming`. The remaining
     operations — ``execute_code_streaming``, ``read_file``, ``write_file``,
     ``remove_file``, and ``list_files`` — are implemented via shell commands
-    piped through :meth:`execute_streaming`.
+    piped through :meth:`execute_streaming`. The file operations go through
+    :meth:`~strands.sandbox.base.Sandbox.execute`, so each one emits a
+    ``sandbox.execute`` tracing span.
 
     Subclasses may override any method with a native implementation for better
     performance or to handle edge cases (e.g., binary-safe file transfer via

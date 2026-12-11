@@ -27,6 +27,7 @@ import logging
 import threading
 from abc import ABC, abstractmethod
 from collections.abc import AsyncGenerator
+from contextlib import aclosing
 from typing import Any
 
 import opentelemetry.trace as trace_api
@@ -251,6 +252,11 @@ class Sandbox(ABC):
         :class:`ExecutionResult`. Use :meth:`execute_streaming` when you need to
         process output as it arrives.
 
+        Runs inside a ``sandbox.execute`` tracing span that records the sandbox
+        class, the timeout and the exit code. Calling :meth:`execute_streaming`
+        directly, or overriding this method without calling ``super()``, emits
+        no span.
+
         Args:
             command: The shell command to execute.
             timeout: Maximum execution time in seconds. ``None`` means no timeout.
@@ -292,6 +298,11 @@ class Sandbox(ABC):
         Consumes :meth:`execute_code_streaming` and returns the final
         :class:`ExecutionResult`. Use :meth:`execute_code_streaming` when you
         need to process output as it arrives.
+
+        Runs inside a ``sandbox.execute_code`` tracing span that records the
+        sandbox class, the language, the timeout and the exit code. Calling
+        :meth:`execute_code_streaming` directly, or overriding this method
+        without calling ``super()``, emits no span.
 
         Args:
             code: The source code to execute.
@@ -380,8 +391,9 @@ class Sandbox(ABC):
 
 
 async def _final_result(stream: AsyncGenerator[StreamChunk | ExecutionResult, None], operation: str) -> ExecutionResult:
-    """Return the first :class:`ExecutionResult` ``stream`` yields."""
-    async for chunk in stream:
-        if isinstance(chunk, ExecutionResult):
-            return chunk
+    """Return the first :class:`ExecutionResult` ``stream`` yields, closing the stream before returning."""
+    async with aclosing(stream):
+        async for chunk in stream:
+            if isinstance(chunk, ExecutionResult):
+                return chunk
     raise RuntimeError(f"{operation}_streaming() did not yield an ExecutionResult")
