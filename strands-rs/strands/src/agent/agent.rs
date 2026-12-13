@@ -484,6 +484,29 @@ impl Agent {
     /// `InitializedEvent` callbacks that have not run. When an `InitializedEvent` callback fails,
     /// the next call fires every callback again.
     ///
+    /// Until it runs, [`tools`](Self::tools) lacks the tools of MCP clients, a configured sandbox
+    /// and plugins (the memory manager's `search_memory` among them), and a [`SessionManager`]
+    /// has not yet restored the saved session into [`messages`](Self::messages).
+    ///
+    /// ```
+    /// use strands::Agent;
+    /// use strands::testing::MockModel;
+    /// use strands::vended_plugins::todos::Todos;
+    ///
+    /// # #[tokio::main(flavor = "current_thread")]
+    /// # async fn main() -> strands::Result<()> {
+    /// let mut agent = Agent::builder()
+    ///     .model(MockModel::new())
+    ///     .plugins([Todos::default()])
+    ///     .printer(false)
+    ///     .build()?;
+    /// assert!(agent.tool_registry().get("todo_write").is_none());
+    /// agent.initialize().await?;
+    /// assert!(agent.tool_registry().get("todo_write").is_some());
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
     /// # Errors
     ///
     /// A plugin that failed to initialize (later calls fail with the same message), or an
@@ -639,6 +662,8 @@ impl Agent {
     }
 
     /// The conversation history (`messages`).
+    ///
+    /// A [`SessionManager`] replaces it with the saved session in [`initialize`](Self::initialize).
     #[must_use]
     pub fn messages(&self) -> &[Message] {
         self.local.messages()
@@ -711,6 +736,8 @@ impl Agent {
     }
 
     /// The agent's tools.
+    ///
+    /// Holds plugin, MCP and sandbox tools only after [`initialize`](Self::initialize).
     #[must_use]
     pub fn tool_registry(&self) -> &ToolRegistry {
         self.local.tool_registry()
@@ -722,6 +749,8 @@ impl Agent {
     }
 
     /// The registered tools (`tools`).
+    ///
+    /// Holds plugin, MCP and sandbox tools only after [`initialize`](Self::initialize).
     #[must_use]
     pub fn tools(&self) -> Vec<Arc<dyn Tool>> {
         self.local.tool_registry().list()
