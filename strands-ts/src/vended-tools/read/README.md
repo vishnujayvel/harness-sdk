@@ -47,13 +47,14 @@ The default tool, produced by `makeRead()`.
 
 ### `makeRead(options?)` / `makeRead(sandbox, options?)`
 
-| Option          | Type      | Default                                       | Description                                                                                                     |
-| --------------- | --------- | --------------------------------------------- | --------------------------------------------------------------------------------------------------------------- |
-| `media`         | `boolean` | `true`                                        | Return images and documents as media blocks. When `false`, those files return a short text placeholder instead. |
-| `name`          | `string`  | `'read'`                                      | Tool name.                                                                                                      |
-| `description`   | `string`  | `DEFAULT_READ_DESCRIPTION` (+ media sentence) | Description shown to the model. The default mentions media only when `media` is on.                             |
-| `maxBytes`      | `number`  | `1048576` (1MB)                               | Maximum size of the returned text window. Raise it to read large single-line files (minified JSON, etc.).       |
-| `maxMediaBytes` | `number`  | `10485760` (10MB)                             | Maximum size of an image or document read.                                                                      |
+| Option           | Type             | Default                                       | Description                                                                                                     |
+| ---------------- | ---------------- | --------------------------------------------- | --------------------------------------------------------------------------------------------------------------- |
+| `media`          | `boolean`        | `true`                                        | Return images and documents as media blocks. When `false`, those files return a short text placeholder instead. |
+| `name`           | `string`         | `'read'`                                      | Tool name.                                                                                                      |
+| `description`    | `string`         | `DEFAULT_READ_DESCRIPTION` (+ media sentence) | Description shown to the model. The default mentions media only when `media` is on.                             |
+| `maxBytes`       | `number`         | `1048576` (1MB)                               | Maximum size of the returned text window. Raise it to read large single-line files (minified JSON, etc.).       |
+| `maxMediaBytes`  | `number`         | `10485760` (10MB)                             | Maximum size of an image or document read.                                                                      |
+| `staleFileGuard` | `StaleFileGuard` | none                                          | Remember each file read, so `edit` and `write` sharing the guard refuse to overwrite later changes.             |
 
 ### Input
 

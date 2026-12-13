@@ -11,6 +11,7 @@ import { tool } from '../../tools/tool-factory.js'
 import { z } from 'zod'
 import { Sandbox } from '../../sandbox/base.js'
 import { validateAbsolutePath } from '../paths.js'
+import type { StaleFileGuard } from '../stale-file-guard.js'
 
 /**
  * Default model-facing description of the edit tool.
@@ -67,6 +68,8 @@ export interface MakeEditOptions {
   name?: string
   /** Description shown to the model. Defaults to {@link DEFAULT_EDIT_DESCRIPTION}. */
   description?: string
+  /** Refuse to edit a file that changed since the agent last read it. Share it with `read` and `write`. */
+  staleFileGuard?: StaleFileGuard
 }
 
 /**
@@ -102,15 +105,24 @@ export function makeEdit(
       if (input.old_str === '') throw new Error('old_str must not be empty.')
       const sandbox = boundSandbox ?? context!.agent.sandbox
 
-      const content = await sandbox.readText(input.path)
-      const matches = findMatches(content, input.old_str)
-      const match = matches[0]
-      if (!match) throw new Error(`old_str did not appear verbatim in ${input.path}.`)
-      if (matches.length > 1)
-        throw new Error(`old_str appears ${matches.length} times in ${input.path}; make it unique.`)
-      const [start, end] = match
-      const replacement = input.new_str.replace(LINE_BREAK, lineEndingAt(content, start))
-      await sandbox.writeText(input.path, content.slice(0, start) + replacement + content.slice(end))
+      const guard = options.staleFileGuard
+      const apply = async (): Promise<void> => {
+        // Same decoding as `Sandbox.readText`; the guard compares the raw bytes.
+        const bytes = await sandbox.readFile(input.path)
+        await guard?.check(input.path, bytes, 'editing')
+        const content = new TextDecoder().decode(bytes)
+        const matches = findMatches(content, input.old_str)
+        const match = matches[0]
+        if (!match) throw new Error(`old_str did not appear verbatim in ${input.path}.`)
+        if (matches.length > 1)
+          throw new Error(`old_str appears ${matches.length} times in ${input.path}; make it unique.`)
+        const [start, end] = match
+        const replacement = input.new_str.replace(LINE_BREAK, lineEndingAt(content, start))
+        const newContent = content.slice(0, start) + replacement + content.slice(end)
+        await sandbox.writeText(input.path, newContent)
+        await guard?.remember(input.path, new TextEncoder().encode(newContent))
+      }
+      await (guard ? guard.locked(input.path, apply) : apply())
       return `Edited ${input.path}.`
     },
   })

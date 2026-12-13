@@ -13,6 +13,7 @@ import { tool } from '../../tools/tool-factory.js'
 import { z } from 'zod'
 import { Sandbox } from '../../sandbox/base.js'
 import { validateAbsolutePath } from '../paths.js'
+import type { StaleFileGuard } from '../stale-file-guard.js'
 
 /**
  * Default model-facing description of the write tool.
@@ -33,6 +34,8 @@ export interface MakeWriteOptions {
   name?: string
   /** Description shown to the model. Defaults to {@link DEFAULT_WRITE_DESCRIPTION}. */
   description?: string
+  /** Refuse to overwrite a file that changed since the agent last read it. Share it with `read` and `edit`. */
+  staleFileGuard?: StaleFileGuard
 }
 
 /**
@@ -69,12 +72,30 @@ export function makeWrite(
       if (!boundSandbox && !context) throw new Error('Tool context is required for write operations')
       const sandbox = boundSandbox ?? context!.agent.sandbox
 
-      await sandbox.writeText(input.path, input.content)
+      const guard = options.staleFileGuard
+      const apply = async (): Promise<void> => {
+        if (guard?.needsCurrent(input.path)) await checkOverwrite(sandbox, input.path, guard)
+        await sandbox.writeText(input.path, input.content)
+        await guard?.remember(input.path, new TextEncoder().encode(input.content))
+      }
+      await (guard ? guard.locked(input.path, apply) : apply())
       const lineCount = input.content === '' ? 0 : input.content.replace(/\n$/, '').split('\n').length
       const noun = lineCount === 1 ? 'line' : 'lines'
       return `Wrote ${lineCount} ${noun} to ${input.path}.`
     },
   })
+}
+
+async function checkOverwrite(sandbox: Sandbox, filePath: string, guard: StaleFileGuard): Promise<void> {
+  let current: Uint8Array
+  try {
+    current = await sandbox.readFile(filePath)
+  } catch (error) {
+    // `SandboxPathNotFoundError` carries this code too, as do raw Node fs errors from custom sandboxes.
+    if ((error as { code?: unknown } | null)?.code === 'ENOENT') return
+    throw error
+  }
+  await guard.check(filePath, current, 'writing to')
 }
 
 /**

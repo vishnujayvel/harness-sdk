@@ -16,6 +16,7 @@ import { Sandbox } from '../../sandbox/base.js'
 import { DocumentBlock, ImageBlock } from '../../types/media.js'
 import type { DocumentFormat, ImageFormat } from '../../mime.js'
 import { validateAbsolutePath } from '../paths.js'
+import type { StaleFileGuard } from '../stale-file-guard.js'
 
 const READ_DEFAULT_LIMIT = 2000
 const READ_MAX_BYTES = 1_048_576 // 1MB — mirrors fileEditor so a few long lines cannot blow out model context
@@ -102,6 +103,11 @@ export interface MakeReadOptions {
    * Bedrock's 4.5MB document limits.
    */
   maxMediaBytes?: number
+  /**
+   * Remember each file this tool reads, so the agent's `edit` and `write` tools sharing the same guard can
+   * refuse to overwrite later changes. A read counts once the file is fetched and recognised, even a partial one.
+   */
+  staleFileGuard?: StaleFileGuard
 }
 
 type ReadTool = InvokableTool<z.infer<typeof readInputSchema>, string | ImageBlock | DocumentBlock>
@@ -149,6 +155,7 @@ export function makeRead(sandboxOrOptions?: Sandbox | MakeReadOptions, maybeOpti
               'or webp image. If a shell tool is available, use it to identify or extract text.'
           )
         }
+        await options.staleFileGuard?.remember(input.path, bytes)
         if (!media) return mediaPlaceholder(input.path, 'Image', imageFormat, bytes.length)
         assertMediaWithinSizeLimit(input.path, 'image', bytes.length, maxMediaBytes)
         return new ImageBlock({ format: imageFormat, source: { bytes } })
@@ -162,6 +169,7 @@ export function makeRead(sandboxOrOptions?: Sandbox | MakeReadOptions, maybeOpti
               'document. If a shell tool is available, use it to identify or extract text.'
           )
         }
+        await options.staleFileGuard?.remember(input.path, bytes)
         if (!media) return mediaPlaceholder(input.path, 'Document', ext, bytes.length)
         assertMediaWithinSizeLimit(input.path, 'document', bytes.length, maxMediaBytes)
         return new DocumentBlock({ format: ext as DocumentFormat, name: documentName(input.path), source: { bytes } })
@@ -177,6 +185,7 @@ export function makeRead(sandboxOrOptions?: Sandbox | MakeReadOptions, maybeOpti
           cause: error,
         })
       }
+      await options.staleFileGuard?.remember(input.path, bytes)
 
       const lines = content === '' ? [] : content.replace(/\n$/, '').split('\n')
       if (lines.length === 0) {

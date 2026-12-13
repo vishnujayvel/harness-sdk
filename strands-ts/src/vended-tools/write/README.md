@@ -36,10 +36,11 @@ The default tool, produced by `makeWrite()`.
 
 ### `makeWrite(options?)` / `makeWrite(sandbox, options?)`
 
-| Option        | Type     | Default                     | Description                     |
-| ------------- | -------- | --------------------------- | ------------------------------- |
-| `name`        | `string` | `write`                     | Tool name.                      |
-| `description` | `string` | `DEFAULT_WRITE_DESCRIPTION` | Description shown to the model. |
+| Option           | Type             | Default                     | Description                                                                                              |
+| ---------------- | ---------------- | --------------------------- | -------------------------------------------------------------------------------------------------------- |
+| `name`           | `string`         | `write`                     | Tool name.                                                                                               |
+| `description`    | `string`         | `DEFAULT_WRITE_DESCRIPTION` | Description shown to the model.                                                                          |
+| `staleFileGuard` | `StaleFileGuard` | none                        | Refuse to overwrite a file that changed since the agent last read it, or (by default) one it never read. |
 
 ### Input
 

@@ -43,10 +43,11 @@ The default tool, produced by `makeEdit()`. Reads the sandbox from the agent's c
 
 ### `makeEdit(options?)` / `makeEdit(sandbox, options?)`
 
-| Option        | Type     | Default                    | Description                     |
-| ------------- | -------- | -------------------------- | ------------------------------- |
-| `name`        | `string` | `edit`                     | Tool name.                      |
-| `description` | `string` | `DEFAULT_EDIT_DESCRIPTION` | Description shown to the model. |
+| Option           | Type             | Default                    | Description                                                                                         |
+| ---------------- | ---------------- | -------------------------- | --------------------------------------------------------------------------------------------------- |
+| `name`           | `string`         | `edit`                     | Tool name.                                                                                          |
+| `description`    | `string`         | `DEFAULT_EDIT_DESCRIPTION` | Description shown to the model.                                                                     |
+| `staleFileGuard` | `StaleFileGuard` | none                       | Refuse to edit a file that changed since the agent last read it, or (by default) one it never read. |
 
 ### Input
 
