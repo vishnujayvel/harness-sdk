@@ -10,11 +10,13 @@ Pairs with the companion ``read`` and ``edit`` vended tools.
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 from typing import TYPE_CHECKING
 
 from ...tools.decorator import tool
 from ...types.tools import ToolContext
 from .._paths import validate_absolute_path
+from .._stale_file_guard import StaleFileGuard
 
 if TYPE_CHECKING:
     from ...sandbox.base import Sandbox
@@ -30,6 +32,7 @@ def make_write(
     sandbox: Sandbox | None = None,
     name: str = "write",
     description: str = DEFAULT_WRITE_DESCRIPTION,
+    stale_file_guard: StaleFileGuard | None = None,
 ) -> DecoratedFunctionTool:
     """Create a sandbox-routed write tool.
 
@@ -43,6 +46,8 @@ def make_write(
             configured sandbox is used at call time.
         name: Tool name. Defaults to ``"write"``.
         description: Tool description shown to the model.
+        stale_file_guard: Refuse to overwrite a file that changed since the agent last read it.
+            Share the same guard with the agent's ``read`` and ``edit`` tools.
 
     Returns:
         A decorated tool that writes files through the sandbox.
@@ -72,12 +77,25 @@ def make_write(
         validate_absolute_path(path)
         active = sandbox if sandbox is not None else tool_context.agent.sandbox
 
-        await active.write_text(path, content)
+        async with stale_file_guard._locked(path) if stale_file_guard is not None else nullcontext():
+            if stale_file_guard is not None and stale_file_guard._needs_current(path):
+                await _check_overwrite(active, path, stale_file_guard)
+            await active.write_text(path, content)
+            if stale_file_guard is not None:
+                stale_file_guard._remember(path, content.encode("utf-8"))
         line_count = 0 if content == "" else len(content.removesuffix("\n").split("\n"))
         noun = "line" if line_count == 1 else "lines"
         return f"Wrote {line_count} {noun} to {path}."
 
     return write_tool
+
+
+async def _check_overwrite(sandbox: Sandbox, path: str, guard: StaleFileGuard) -> None:
+    try:
+        current = await sandbox.read_file(path)
+    except FileNotFoundError:
+        return
+    guard._check(path, current, "writing to")
 
 
 write = make_write()

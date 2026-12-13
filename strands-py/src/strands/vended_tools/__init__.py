@@ -14,6 +14,10 @@ tool is retained for compatibility but is deprecated; Docker/SSH sandboxes
 still vend it alongside ``read``/``write`` for continuity. Calling
 :func:`make_file_editor` emits a :class:`DeprecationWarning`.
 
+Pass one :class:`StaleFileGuard` to :func:`make_read`, :func:`make_edit`, and
+:func:`make_write` to refuse edits and overwrites of files that changed since the
+agent last read them.
+
 The :data:`write` tool creates or overwrites a text file with the full provided
 content; pair with the companion ``read`` and ``edit`` vended tools for the
 focused file-editing surface.
@@ -85,6 +89,7 @@ import warnings
 from typing import TYPE_CHECKING, Any
 
 from ._bash import _RENAME_RATIONALE, make_bash  # noqa: F401  deprecated tool, kept importable until v2.0.0
+from ._stale_file_guard import StaleFileGuard
 from .edit import edit, make_edit
 from .file_editor import file_editor, make_file_editor
 from .graph import graph, make_graph
@@ -151,6 +156,7 @@ def __getattr__(name: str) -> Any:
 
 __all__ = [
     "HANDOFF_INTERRUPT_NAME",
+    "StaleFileGuard",
     "edit",
     "file_editor",
     "graph",

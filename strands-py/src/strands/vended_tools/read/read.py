@@ -17,6 +17,7 @@ from ...tools.decorator import tool
 from ...types.media import DocumentFormat, ImageFormat
 from ...types.tools import ToolContext, ToolResult
 from .._paths import validate_absolute_path
+from .._stale_file_guard import StaleFileGuard
 
 if TYPE_CHECKING:
     from ...sandbox.base import Sandbox
@@ -72,6 +73,7 @@ def make_read(
     description: str | None = None,
     max_bytes: int = _READ_MAX_BYTES,
     max_media_bytes: int = _READ_MAX_MEDIA_BYTES,
+    stale_file_guard: StaleFileGuard | None = None,
 ) -> DecoratedFunctionTool:
     """Create a sandbox-routed ``read`` tool.
 
@@ -93,6 +95,9 @@ def make_read(
         max_media_bytes: Maximum byte size for image and document reads.
             Defaults to 10MB, above Anthropic's 5MB image and Bedrock's 4.5MB
             document limits.
+        stale_file_guard: Remember each file this tool reads, so the agent's ``edit`` and
+            ``write`` tools sharing the same guard can refuse to overwrite later changes. A read
+            counts once the file is fetched and recognised, even a partial one.
 
     Returns:
         A decorated tool that reads files through the sandbox.
@@ -134,6 +139,8 @@ def make_read(
                     f"{path} has a .{extension} extension but its {len(data)} bytes are not a png, jpeg, gif, "
                     f"or webp image. If a shell tool is available, use it to identify or extract text."
                 )
+            if stale_file_guard is not None:
+                stale_file_guard._remember(path, data)
             if not media:
                 return _media_placeholder(path, "Image", image_format, len(data))
             _assert_media_within_size_limit(path, "image", len(data), max_media_bytes)
@@ -151,6 +158,8 @@ def make_read(
                     f"{path} has a .{extension} extension but its {len(data)} bytes are not a valid "
                     f"{extension} document. If a shell tool is available, use it to identify or extract text."
                 )
+            if stale_file_guard is not None:
+                stale_file_guard._remember(path, data)
             if not media:
                 return _media_placeholder(path, "Document", extension, len(data))
             _assert_media_within_size_limit(path, "document", len(data), max_media_bytes)
@@ -176,6 +185,8 @@ def make_read(
                 f"{path} is not UTF-8 text (decode failed at byte {error.start}). If a shell tool is "
                 f"available, inspect it there."
             ) from error
+        if stale_file_guard is not None:
+            stale_file_guard._remember(path, content.encode("utf-8"))
 
         lines = [] if content == "" else content.removesuffix("\n").split("\n")
         if not lines:

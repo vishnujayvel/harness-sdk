@@ -11,11 +11,13 @@ Pairs with the companion ``read`` and ``write`` vended tools.
 from __future__ import annotations
 
 import re
+from contextlib import nullcontext
 from typing import TYPE_CHECKING
 
 from ...tools.decorator import tool
 from ...types.tools import ToolContext
 from .._paths import validate_absolute_path
+from .._stale_file_guard import StaleFileGuard
 
 if TYPE_CHECKING:
     from ...sandbox.base import Sandbox
@@ -43,6 +45,7 @@ def make_edit(
     sandbox: Sandbox | None = None,
     name: str = "edit",
     description: str = DEFAULT_EDIT_DESCRIPTION,
+    stale_file_guard: StaleFileGuard | None = None,
 ) -> DecoratedFunctionTool:
     """Create a sandbox-routed edit tool.
 
@@ -56,6 +59,8 @@ def make_edit(
             configured sandbox is used at call time.
         name: Tool name. Defaults to ``"edit"``.
         description: Tool description shown to the model.
+        stale_file_guard: Refuse to edit a file that changed since the agent last read it.
+            Share the same guard with the agent's ``read`` and ``write`` tools.
 
     Returns:
         A decorated tool that performs the edit through the sandbox.
@@ -81,16 +86,22 @@ def make_edit(
             raise ValueError("old_str must not be empty.")
         active = sandbox if sandbox is not None else tool_context.agent.sandbox
 
-        content = await active.read_text(path)
-        pattern = r"\r?\n".join(re.escape(line) for line in _LINE_BREAK.split(old_str))
-        matches = list(re.finditer(pattern, content))
-        if not matches:
-            raise ValueError(f"old_str did not appear verbatim in {path}.")
-        if len(matches) > 1:
-            raise ValueError(f"old_str appears {len(matches)} times in {path}; make it unique.")
-        match = matches[0]
-        replacement = _LINE_BREAK.sub(_line_ending_at(content, match.start()), new_str)
-        await active.write_text(path, content[: match.start()] + replacement + content[match.end() :])
+        async with stale_file_guard._locked(path) if stale_file_guard is not None else nullcontext():
+            content = await active.read_text(path)
+            if stale_file_guard is not None:
+                stale_file_guard._check(path, content.encode("utf-8"), "editing")
+            pattern = r"\r?\n".join(re.escape(line) for line in _LINE_BREAK.split(old_str))
+            matches = list(re.finditer(pattern, content))
+            if not matches:
+                raise ValueError(f"old_str did not appear verbatim in {path}.")
+            if len(matches) > 1:
+                raise ValueError(f"old_str appears {len(matches)} times in {path}; make it unique.")
+            match = matches[0]
+            replacement = _LINE_BREAK.sub(_line_ending_at(content, match.start()), new_str)
+            new_content = content[: match.start()] + replacement + content[match.end() :]
+            await active.write_text(path, new_content)
+            if stale_file_guard is not None:
+                stale_file_guard._remember(path, new_content.encode("utf-8"))
         return f"Edited {path}."
 
     return edit_tool
