@@ -300,6 +300,23 @@ class TestStrReplace:
             await editor(command="str_replace", path=file_path, tool_context=ctx, old_str="DUP", new_str="NEW")
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("content", "old_str", "expected_lines"),
+        [
+            ("DUP Line 1\nLine 2\nDUP Line 3", "DUP", r"\[1, 3\]"),
+            ("a\nif x:\n    pass\nb\nif x:\n    pass\n", "if x:\n    pass", r"\[2, 5\]"),
+            ("x = DUP + DUP\nend", "DUP", r"\[1, 1\]"),
+        ],
+        ids=["single-line", "multi-line", "same-line"],
+    )
+    async def test_multiple_occurrences_list_the_start_line_of_each(
+        self, editor, ctx, tmp_path, content, old_str, expected_lines
+    ):
+        file_path = _write(tmp_path / "test.txt", content)
+        with pytest.raises(ValueError, match=rf"in lines {expected_lines}\."):
+            await editor(command="str_replace", path=file_path, tool_context=ctx, old_str=old_str, new_str="NEW")
+
+    @pytest.mark.asyncio
     async def test_nonexistent_raises(self, editor, ctx, tmp_path):
         with pytest.raises(ValueError, match="does not exist"):
             await editor(

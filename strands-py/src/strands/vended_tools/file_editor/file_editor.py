@@ -217,8 +217,7 @@ def _build_str_replace_result(
     if occurrences == 0:
         raise ValueError(f"No replacement was performed, old_str `{old_str}` did not appear verbatim in {file_path}.")
     if occurrences > 1:
-        lines = original_content.split("\n")
-        line_numbers = [i + 1 for i, line in enumerate(lines) if old_str in line]
+        line_numbers = _occurrence_start_lines(original_content, old_str)
         raise ValueError(
             f"No replacement was performed. Multiple occurrences of old_str `{old_str}` in lines "
             f"{line_numbers}. Please ensure it is unique"
@@ -234,6 +233,16 @@ def _build_str_replace_result(
     snippet = "\n".join(new_lines[start_line:end_line])
 
     return new_content, snippet, start_line
+
+
+def _occurrence_start_lines(content: str, old_str: str) -> list[int]:
+    """Return the 1-indexed line where each non-overlapping occurrence of ``old_str`` starts."""
+    lines: list[int] = []
+    position = content.find(old_str)
+    while position != -1:
+        lines.append(content.count("\n", 0, position) + 1)
+        position = content.find(old_str, position + len(old_str))
+    return lines
 
 
 def _build_insert_result(original_content: str, insert_line: int, new_str: str) -> tuple[str, str, int]:
