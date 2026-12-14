@@ -25,7 +25,7 @@
  */
 
 import type { AfterModelCallEvent, BeforeToolCallEvent } from '../../../hooks/events.js'
-import { InterventionHandler, type Awaitable } from '../../../interventions/handler.js'
+import { InterventionHandler, proceedOnlyMethods, type Awaitable } from '../../../interventions/handler.js'
 import type { LifecycleObserver } from '../../../types/lifecycle-observer.js'
 import { proceed, type Confirm, type Guide, type Proceed } from '../../../interventions/actions.js'
 import type { LocalAgent } from '../../../types/agent.js'
@@ -91,3 +91,7 @@ export abstract class SteeringHandler extends InterventionHandler implements Lif
     return this._contextProviders.map((provider) => provider.context)
   }
 }
+
+// The narrowed defaults always proceed, so a subclass that keeps one adds no hook and no span for it.
+proceedOnlyMethods.add(SteeringHandler.prototype.beforeToolCall)
+proceedOnlyMethods.add(SteeringHandler.prototype.afterModelCall)

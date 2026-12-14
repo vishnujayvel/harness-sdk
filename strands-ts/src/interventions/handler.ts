@@ -21,6 +21,15 @@ export type Awaitable<T> = T | Promise<T>
 export type OnError = 'throw' | 'proceed' | 'deny'
 
 /**
+ * Lifecycle method implementations that always proceed, such as a subclass's narrowed defaults.
+ * The registry treats a handler whose method is one of these as not overriding it, so it neither
+ * dispatches nor traces a decision nobody made.
+ *
+ * @internal
+ */
+export const proceedOnlyMethods = new WeakSet<object>()
+
+/**
  * Base class for intervention handlers.
  *
  * Handlers override the lifecycle methods they care about. Default implementations

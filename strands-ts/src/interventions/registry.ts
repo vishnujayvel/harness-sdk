@@ -11,12 +11,23 @@ import { HookOrder } from '../hooks/types.js'
 import { Message, TextBlock } from '../types/messages.js'
 import type { Guide, InterventionAction } from './actions.js'
 import { defaultEvaluate } from './actions.js'
-import { InterventionHandler } from './handler.js'
+import { InterventionHandler, proceedOnlyMethods } from './handler.js'
 import { InterruptError } from '../interrupt.js'
 import { logger } from '../logging/logger.js'
 import type { JSONValue } from '../types/json.js'
+import { Tracer } from '../telemetry/tracer.js'
+import { normalizeError } from '../errors.js'
 
 type LifecycleMethod = 'beforeInvocation' | 'beforeToolCall' | 'afterToolCall' | 'beforeModelCall' | 'afterModelCall'
+
+// Span attribute values match the Python SDK, whose lifecycle method names are snake_case.
+const LIFECYCLE_EVENT_NAME: Record<LifecycleMethod, string> = {
+  beforeInvocation: 'before_invocation',
+  beforeToolCall: 'before_tool_call',
+  afterToolCall: 'after_tool_call',
+  beforeModelCall: 'before_model_call',
+  afterModelCall: 'after_model_call',
+}
 
 /**
  * Bridges {@link InterventionHandler} instances and the Strands hook system.
@@ -29,8 +40,14 @@ type LifecycleMethod = 'beforeInvocation' | 'beforeToolCall' | 'afterToolCall' |
  */
 export class InterventionRegistry {
   private readonly _handlers: InterventionHandler[]
+  private readonly _tracer: Tracer
 
-  constructor(handlers: InterventionHandler[], hookRegistry: HookRegistry) {
+  /**
+   * @param handlers - Handlers in dispatch order.
+   * @param hookRegistry - Registry to attach the lifecycle callbacks to.
+   * @param tracer - The agent's tracer, so each evaluation's span nests under the agent loop cycle.
+   */
+  constructor(handlers: InterventionHandler[], hookRegistry: HookRegistry, tracer: Tracer = new Tracer()) {
     const seen = new Set<string>()
     for (const h of handlers) {
       if (seen.has(h.name)) {
@@ -39,6 +56,7 @@ export class InterventionRegistry {
       seen.add(h.name)
     }
     this._handlers = handlers
+    this._tracer = tracer
     this._registerHooks(hookRegistry)
   }
 
@@ -48,27 +66,27 @@ export class InterventionRegistry {
   }
 
   private _registerHooks(hookRegistry: HookRegistry): void {
-    if (this._handlers.some((h) => h.beforeInvocation !== InterventionHandler.prototype.beforeInvocation)) {
+    if (this._handlers.some((h) => overrides(h, 'beforeInvocation'))) {
       hookRegistry.addCallback(BeforeInvocationEvent, (e) => this._onBeforeInvocation(e), {
         order: HookOrder.INTERVENTION_INPUT,
       })
     }
-    if (this._handlers.some((h) => h.beforeToolCall !== InterventionHandler.prototype.beforeToolCall)) {
+    if (this._handlers.some((h) => overrides(h, 'beforeToolCall'))) {
       hookRegistry.addCallback(BeforeToolCallEvent, (e) => this._onBeforeToolCall(e), {
         order: HookOrder.INTERVENTION_INPUT,
       })
     }
-    if (this._handlers.some((h) => h.afterToolCall !== InterventionHandler.prototype.afterToolCall)) {
+    if (this._handlers.some((h) => overrides(h, 'afterToolCall'))) {
       hookRegistry.addCallback(AfterToolCallEvent, (e) => this._onAfterToolCall(e), {
         order: HookOrder.INTERVENTION_OUTPUT,
       })
     }
-    if (this._handlers.some((h) => h.beforeModelCall !== InterventionHandler.prototype.beforeModelCall)) {
+    if (this._handlers.some((h) => overrides(h, 'beforeModelCall'))) {
       hookRegistry.addCallback(BeforeModelCallEvent, (e) => this._onBeforeModelCall(e), {
         order: HookOrder.INTERVENTION_INPUT,
       })
     }
-    if (this._handlers.some((h) => h.afterModelCall !== InterventionHandler.prototype.afterModelCall)) {
+    if (this._handlers.some((h) => overrides(h, 'afterModelCall'))) {
       hookRegistry.addCallback(AfterModelCallEvent, (e) => this._onAfterModelCall(e), {
         order: HookOrder.INTERVENTION_OUTPUT,
       })
@@ -217,22 +235,12 @@ export class InterventionRegistry {
     const guides: Array<{ handlerName: string; action: Guide }> = []
 
     for (const handler of this._handlers) {
-      if (handler[method] === InterventionHandler.prototype[method]) continue
+      if (!overrides(handler, method)) continue
 
       logger.debug(`handler=<${handler.name}>, event=<${method}> | evaluating`)
 
-      let action: InterventionAction | undefined
-      try {
-        action = await handler[method](event as never)
-      } catch (error) {
-        // InterruptError is intentional control flow (pauses the agent),
-        // not a handler failure. Always propagate regardless of onError.
-        if (error instanceof InterruptError) {
-          throw error
-        }
-        action = this._handleError(handler, method, error)
-        if (!action) continue
-      }
+      const action = await this._evaluate(handler, method, event)
+      if (!action) continue
 
       logger.debug(`handler=<${handler.name}>, event=<${method}> | returned ${action.type}`)
 
@@ -269,6 +277,45 @@ export class InterventionRegistry {
     }
   }
 
+  /**
+   * Run one handler's lifecycle method inside an intervention span.
+   *
+   * @returns The handler's action, or its `onError` replacement when it threw.
+   */
+  private async _evaluate(
+    handler: InterventionHandler,
+    method: LifecycleMethod,
+    event: HookableEvent
+  ): Promise<InterventionAction | undefined> {
+    const toolUse =
+      event instanceof BeforeToolCallEvent || event instanceof AfterToolCallEvent ? event.toolUse : undefined
+    const span = this._tracer.startInterventionSpan({
+      handlerName: handler.name,
+      lifecycleEvent: LIFECYCLE_EVENT_NAME[method],
+      ...(toolUse && { toolUse }),
+    })
+    let action: InterventionAction | undefined
+    try {
+      action = await this._tracer.withSpanContext(span, () => handler[method](event as never))
+    } catch (error) {
+      // InterruptError is intentional control flow (pauses the agent),
+      // not a handler failure. Always propagate regardless of onError.
+      if (error instanceof InterruptError) {
+        this._tracer.endInterventionSpan(span, { cancellation: error })
+        throw error
+      }
+      let fallback: InterventionAction | undefined
+      try {
+        fallback = this._handleError(handler, method, error)
+      } finally {
+        this._tracer.endInterventionSpan(span, { error: normalizeError(error), action: fallback })
+      }
+      return fallback
+    }
+    this._tracer.endInterventionSpan(span, { action })
+    return action
+  }
+
   private _handleError(handler: InterventionHandler, method: string, error: unknown): InterventionAction | undefined {
     const errorMsg = error instanceof Error ? error.message : String(error)
 
@@ -280,4 +327,10 @@ export class InterventionRegistry {
       return undefined
     }
   }
+}
+
+/** Whether the handler implements `method` with something other than an always-proceed default. */
+function overrides(handler: InterventionHandler, method: LifecycleMethod): boolean {
+  const implementation = handler[method]
+  return implementation !== InterventionHandler.prototype[method] && !proceedOnlyMethods.has(implementation)
 }

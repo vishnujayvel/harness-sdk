@@ -283,3 +283,27 @@ export interface EndSandboxExecutionSpanOptions {
   /** Error that cancelled the execution, such as an abort signal firing. */
   cancellation?: Error
 }
+
+/**
+ * Options for starting an intervention span.
+ */
+export interface StartInterventionSpanOptions {
+  /** Name of the handler being evaluated. */
+  handlerName: string
+  /** The lifecycle point evaluated, such as `before_tool_call` or `after_model_call`. */
+  lifecycleEvent: string
+  /** The tool call being evaluated, for tool lifecycle points. */
+  toolUse?: { name: string; toolUseId: string }
+}
+
+/**
+ * Options for ending an intervention span.
+ */
+export interface EndInterventionSpanOptions {
+  /** The action the handler returned, or its `onError` replacement. */
+  action?: { type: string; reason?: string; feedback?: string; prompt?: string } | undefined
+  /** Error the handler threw. */
+  error?: Error
+  /** Error that paused or cancelled the evaluation, such as an interrupt. */
+  cancellation?: Error
+}

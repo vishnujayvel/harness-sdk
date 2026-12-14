@@ -1026,6 +1026,117 @@ describe('Tracer', () => {
     })
   })
 
+  describe('intervention spans', () => {
+    it('startInterventionSpan records the handler, lifecycle point and tool call', () => {
+      const tracer = new Tracer({ 'session.id': 's-1' })
+
+      tracer.startInterventionSpan({
+        handlerName: 'policy',
+        lifecycleEvent: 'before_tool_call',
+        toolUse: { name: 'shell', toolUseId: 't-1' },
+      })
+
+      const [spanName, options] = getStartSpanCall()
+      expect(spanName).toBe('intervention policy')
+      expect(options.attributes).toStrictEqual({
+        'gen_ai.operation.name': 'intervention',
+        'gen_ai.system': 'strands-agents',
+        'strands.intervention.handler': 'policy',
+        'strands.intervention.lifecycle_event': 'before_tool_call',
+        'strands.intervention.tool_name': 'shell',
+        'strands.intervention.tool_use_id': 't-1',
+        'session.id': 's-1',
+      })
+    })
+
+    it('startInterventionSpan omits tool attributes and marks Langfuse spans as guardrails', () => {
+      vi.stubEnv('LANGFUSE_BASE_URL', 'https://cloud.langfuse.com')
+      const tracer = new Tracer()
+
+      tracer.startInterventionSpan({ handlerName: 'judge', lifecycleEvent: 'after_model_call' })
+
+      const [, options] = getStartSpanCall()
+      expect(options.attributes).toStrictEqual({
+        'gen_ai.operation.name': 'intervention',
+        'gen_ai.system': 'strands-agents',
+        'strands.intervention.handler': 'judge',
+        'strands.intervention.lifecycle_event': 'after_model_call',
+        'langfuse.observation.type': 'guardrail',
+      })
+    })
+
+    it.each([
+      { name: 'reason', action: { type: 'deny', reason: 'blocked' }, expReason: 'blocked' },
+      { name: 'feedback', action: { type: 'guide', feedback: 'use ls' }, expReason: 'use ls' },
+      { name: 'prompt', action: { type: 'confirm', prompt: 'approve?' }, expReason: 'approve?' },
+      { name: 'reason over feedback', action: { type: 'guide', feedback: 'f', reason: 'r' }, expReason: 'r' },
+      { name: 'no reason', action: { type: 'proceed' }, expReason: undefined },
+      { name: 'an empty reason', action: { type: 'proceed', reason: '' }, expReason: undefined },
+    ])('endInterventionSpan records the action and its $name', ({ action, expReason }) => {
+      const tracer = new Tracer()
+      const span = tracer.startInterventionSpan({ handlerName: 'h', lifecycleEvent: 'before_tool_call' })
+
+      tracer.endInterventionSpan(span, { action })
+
+      expect(mockSpan.calls.setAttributes).toStrictEqual([
+        {
+          attributes: {
+            'gen_ai.event.end_time': expect.any(String),
+            'strands.intervention.action': action.type,
+            ...(expReason !== undefined && { 'strands.intervention.reason': expReason }),
+          },
+        },
+      ])
+      expect(mockSpan.calls.setStatus).toStrictEqual([{ status: { code: SpanStatusCode.OK } }])
+    })
+
+    it('endInterventionSpan records a handler error with its onError replacement action', () => {
+      const tracer = new Tracer()
+      const span = tracer.startInterventionSpan({ handlerName: 'h', lifecycleEvent: 'before_tool_call' })
+      const error = new Error('handler crashed')
+
+      tracer.endInterventionSpan(span, { error, action: { type: 'deny', reason: 'Handler threw: handler crashed' } })
+
+      expect(mockSpan.getAttributeValue('strands.intervention.action')).toBe('deny')
+      expect(mockSpan.calls.setAttribute).toContainEqual({ key: 'error.type', value: 'Error' })
+      expect(mockSpan.calls.setStatus).toStrictEqual([
+        { status: { code: SpanStatusCode.ERROR, message: 'handler crashed' } },
+      ])
+    })
+
+    it('endInterventionSpan ends the span as an error when the handler returned no action', () => {
+      const tracer = new Tracer()
+      const span = tracer.startInterventionSpan({ handlerName: 'h', lifecycleEvent: 'before_tool_call' })
+
+      tracer.endInterventionSpan(span, { action: undefined })
+
+      expect(mockSpan.calls.setAttribute).toContainEqual({ key: 'error.type', value: 'TypeError' })
+      expect(mockSpan.calls.setStatus).toStrictEqual([
+        { status: { code: SpanStatusCode.ERROR, message: 'handler returned no action' } },
+      ])
+    })
+
+    it('endInterventionSpan records a cancellation without setting a status', () => {
+      const tracer = new Tracer()
+      const span = tracer.startInterventionSpan({ handlerName: 'h', lifecycleEvent: 'before_tool_call' })
+      const interrupt = new Error('Interrupt raised')
+      interrupt.name = 'InterruptError'
+
+      tracer.endInterventionSpan(span, { cancellation: interrupt })
+
+      expect(mockSpan.calls.setAttributes).toStrictEqual([
+        {
+          attributes: {
+            'gen_ai.event.end_time': expect.any(String),
+            'strands.cancellation.type': 'InterruptError',
+          },
+        },
+      ])
+      expect(mockSpan.calls.setStatus).toHaveLength(0)
+      expect(mockSpan.calls.end).toHaveLength(1)
+    })
+  })
+
   describe('withSpanContext', () => {
     it('executes callback directly when span is null', () => {
       const tracer = new Tracer()

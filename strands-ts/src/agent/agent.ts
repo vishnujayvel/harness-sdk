@@ -675,7 +675,15 @@ export class Agent implements LocalAgent, InvokableAgent {
     // Initialize hooks registry
     this._hooksRegistry = new HookRegistryImplementation()
 
-    this._interventionRegistry = new InterventionRegistry(config?.interventions ?? [], this._hooksRegistry)
+    // Initialize tracer - OTEL returns no-op tracer if not configured
+    this._tracer = new Tracer(config?.traceAttributes)
+    this._traceAttributes = config?.traceAttributes
+
+    this._interventionRegistry = new InterventionRegistry(
+      config?.interventions ?? [],
+      this._hooksRegistry,
+      this._tracer
+    )
 
     // Initialize middleware registry
     this._middlewareRegistry = new MiddlewareRegistry()
@@ -760,10 +768,6 @@ export class Agent implements LocalAgent, InvokableAgent {
 
     // Store structured output schema
     this._structuredOutputSchema = config?.structuredOutputSchema
-
-    // Initialize tracer - OTEL returns no-op tracer if not configured
-    this._tracer = new Tracer(config?.traceAttributes)
-    this._traceAttributes = config?.traceAttributes
 
     // Initialize meter for local metrics accumulation
     this._meter = new Meter()

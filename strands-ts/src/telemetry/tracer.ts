@@ -68,6 +68,8 @@ import type {
   EndMemoryExtractSpanOptions,
   StartSandboxExecutionSpanOptions,
   EndSandboxExecutionSpanOptions,
+  StartInterventionSpanOptions,
+  EndInterventionSpanOptions,
   Usage,
   Metrics,
 } from './types.js'
@@ -1057,6 +1059,77 @@ export class Tracer {
   }
 
   /**
+   * Start a span for one steering or intervention handler evaluation.
+   *
+   * Parents to the agent loop cycle span (or the agent span outside a cycle), else the current
+   * active span. Run the handler inside {@link withSpanContext} so model calls it makes, such as an
+   * LLM steering judge, nest under this span.
+   *
+   * @param options - Options for starting the intervention span
+   * @returns The span, or null if span creation failed
+   */
+  startInterventionSpan(options: StartInterventionSpanOptions): Span | null {
+    try {
+      const attributes = this._getCommonAttributes('intervention')
+      attributes['strands.intervention.handler'] = options.handlerName
+      attributes['strands.intervention.lifecycle_event'] = options.lifecycleEvent
+      if (options.toolUse) {
+        attributes['strands.intervention.tool_name'] = options.toolUse.name
+        attributes['strands.intervention.tool_use_id'] = options.toolUse.toolUseId
+      }
+      if (this._isLangfuse) attributes['langfuse.observation.type'] = 'guardrail'
+
+      const parentSpan = this._loopSpan ?? this._agentSpan
+      return this._startSpan({
+        name: `intervention ${options.handlerName}`,
+        attributes: { ...attributes, ...this._traceAttributes },
+        spanKind: SpanKind.INTERNAL,
+        ...(parentSpan && { parentSpan }),
+      })
+    } catch (error) {
+      logger.warn(`error=<${error}> | failed to start intervention span`)
+      return null
+    }
+  }
+
+  /**
+   * End an intervention span with the handler's decision.
+   *
+   * Records the action type and the text that explains it (the action's `reason`, else its
+   * `feedback` or `prompt`) verbatim; the reason can quote tool inputs or model output. A value
+   * that is not an action ends the span as an error. A cancellation, such as an interrupt that
+   * pauses the agent, leaves the status UNSET and records `strands.cancellation.type`.
+   *
+   * @param span - The span to end, or null if span creation failed
+   * @param options - Options for ending the intervention span
+   */
+  endInterventionSpan(span: Span | null, options: EndInterventionSpanOptions = {}): void {
+    if (!span) return
+    try {
+      if (options.cancellation) {
+        span.setAttributes({
+          'gen_ai.event.end_time': new Date().toISOString(),
+          'strands.cancellation.type': options.cancellation.name,
+        })
+        span.end()
+        return
+      }
+      const { action } = options
+      const attributes: Record<string, AttributeValue> = {}
+      if (action?.type) attributes['strands.intervention.action'] = action.type
+      const reason = interventionReason(action)
+      if (reason) attributes['strands.intervention.reason'] = reason
+      this._endSpan(
+        span,
+        attributes,
+        options.error ?? (action?.type ? undefined : new TypeError('handler returned no action'))
+      )
+    } catch (err) {
+      logger.warn(`error=<${err}> | failed to end intervention span`)
+    }
+  }
+
+  /**
    * Capture the current active span's context for linking, if one is recording.
    *
    * Used to associate a detached extraction span with the agent run that scheduled it: the
@@ -1562,4 +1635,11 @@ export class Tracer {
       })
       .filter(Boolean)
   }
+}
+
+/**
+ * The text that explains an intervention action: its `reason`, else its `feedback` or `prompt`.
+ */
+function interventionReason(action: EndInterventionSpanOptions['action']): string | undefined {
+  return action?.reason || action?.feedback || action?.prompt
 }
