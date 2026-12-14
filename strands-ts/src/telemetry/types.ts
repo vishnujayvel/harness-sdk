@@ -257,3 +257,29 @@ export interface EndMemoryExtractSpanOptions {
   /** Error that caused the extraction to fail. */
   error?: Error
 }
+
+/**
+ * Options for starting a sandbox execution span.
+ */
+export interface StartSandboxExecutionSpanOptions {
+  /** `execute` for a shell command or `execute_code` for interpreted code. */
+  operation: 'execute' | 'execute_code'
+  /** The sandbox class name, such as `DockerSandbox`. */
+  sandboxType: string
+  /** The interpreter for code execution. */
+  language?: string
+  /** The execution time limit in seconds, if one was given. */
+  timeout?: number
+}
+
+/**
+ * Options for ending a sandbox execution span. Set at most one of `exitCode`, `error` and `cancellation`.
+ */
+export interface EndSandboxExecutionSpanOptions {
+  /** The process exit code, when the execution finished. */
+  exitCode?: number
+  /** Error the execution threw, such as a timeout. */
+  error?: Error
+  /** Error that cancelled the execution, such as an abort signal firing. */
+  cancellation?: Error
+}

@@ -8,6 +8,9 @@
 
 import type { ExecutionResult, FileInfo, StreamChunk } from './types.js'
 import type { Tool } from '../tools/tool.js'
+import { SandboxAbortError } from './errors.js'
+import { normalizeError } from '../errors.js'
+import { Tracer } from '../telemetry/tracer.js'
 
 /**
  * Options for command and code execution.
@@ -40,6 +43,9 @@ export interface ExecuteOptions {
  * the stream and return the final result.
  */
 export abstract class Sandbox {
+  /** Created on first execution, so a sandbox that never executes builds no tracer. */
+  private _tracer: Tracer | undefined
+
   /**
    * Execute a shell command, streaming output.
    *
@@ -129,17 +135,16 @@ export abstract class Sandbox {
    * Consumes {@link executeStreaming} and returns the final {@link ExecutionResult}.
    * Use `executeStreaming` when you need to process output as it arrives.
    *
+   * Runs inside a `sandbox.execute` tracing span that records the sandbox class, the timeout (when
+   * given) and the exit code. Calling `executeStreaming` directly, or overriding this method without
+   * calling `super.execute()`, emits no span.
+   *
    * @param command - The shell command to execute.
    * @param options - Execution options.
    * @returns The execution result with exit code and output.
    */
   async execute(command: string, options?: ExecuteOptions): Promise<ExecutionResult> {
-    for await (const chunk of this.executeStreaming(command, options)) {
-      if (chunk.type === 'executionResult') {
-        return chunk
-      }
-    }
-    throw new Error('executeStreaming() did not yield an ExecutionResult')
+    return this._tracedResult('execute', options, () => this.executeStreaming(command, options))
   }
 
   /**
@@ -148,18 +153,51 @@ export abstract class Sandbox {
    * Consumes {@link executeCodeStreaming} and returns the final {@link ExecutionResult}.
    * Use `executeCodeStreaming` when you need to process output as it arrives.
    *
+   * Runs inside a `sandbox.execute_code` tracing span that records the sandbox class, the language,
+   * the timeout (when given) and the exit code. Calling `executeCodeStreaming` directly, or overriding
+   * this method without calling `super.executeCode()`, emits no span.
+   *
    * @param code - The source code to execute.
    * @param language - The interpreter to use.
    * @param options - Execution options.
    * @returns The execution result with exit code and output.
    */
   async executeCode(code: string, language: string, options?: ExecuteOptions): Promise<ExecutionResult> {
-    for await (const chunk of this.executeCodeStreaming(code, language, options)) {
-      if (chunk.type === 'executionResult') {
-        return chunk
-      }
+    return this._tracedResult(
+      'execute_code',
+      options,
+      () => this.executeCodeStreaming(code, language, options),
+      language
+    )
+  }
+
+  /**
+   * Consume a stream to its final result inside a `sandbox.<operation>` span. The stream is opened
+   * inside the span's context, so spans a backend starts nest under it.
+   */
+  private async _tracedResult(
+    operation: 'execute' | 'execute_code',
+    options: ExecuteOptions | undefined,
+    openStream: () => AsyncIterable<StreamChunk | ExecutionResult>,
+    language?: string
+  ): Promise<ExecutionResult> {
+    const tracer = (this._tracer ??= new Tracer())
+    const span = tracer.startSandboxExecutionSpan({
+      operation,
+      sandboxType: this.constructor.name,
+      ...(language !== undefined && { language }),
+      ...(options?.timeout !== undefined && { timeout: options.timeout }),
+    })
+    let result: ExecutionResult
+    try {
+      result = await tracer.withSpanContext(span, () => finalResult(openStream(), operation))
+    } catch (error) {
+      const outcome = error instanceof SandboxAbortError ? { cancellation: error } : { error: normalizeError(error) }
+      tracer.endSandboxExecutionSpan(span, outcome)
+      throw error
     }
-    throw new Error('executeCodeStreaming() did not yield an ExecutionResult')
+    tracer.endSandboxExecutionSpan(span, { exitCode: result.exitCode })
+    return result
   }
 
   /**
@@ -187,4 +225,21 @@ export abstract class Sandbox {
   async writeText(path: string, content: string): Promise<void> {
     await this.writeFile(path, new TextEncoder().encode(content))
   }
+}
+
+const STREAMING_METHOD = { execute: 'executeStreaming', execute_code: 'executeCodeStreaming' } as const
+
+/**
+ * Return the first {@link ExecutionResult} a stream yields.
+ */
+async function finalResult(
+  stream: AsyncIterable<StreamChunk | ExecutionResult>,
+  operation: 'execute' | 'execute_code'
+): Promise<ExecutionResult> {
+  for await (const chunk of stream) {
+    if (chunk.type === 'executionResult') {
+      return chunk
+    }
+  }
+  throw new Error(`${STREAMING_METHOD[operation]}() did not yield an ExecutionResult`)
 }

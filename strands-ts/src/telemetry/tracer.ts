@@ -66,6 +66,8 @@ import type {
   EndMemoryInjectSpanOptions,
   StartMemoryExtractSpanOptions,
   EndMemoryExtractSpanOptions,
+  StartSandboxExecutionSpanOptions,
+  EndSandboxExecutionSpanOptions,
   Usage,
   Metrics,
 } from './types.js'
@@ -998,6 +1000,59 @@ export class Tracer {
       this._endSpan(span, attributes, options.error)
     } catch (err) {
       logger.warn(`error=<${err}> | failed to end memory extract span`)
+    }
+  }
+
+  /**
+   * Start a span for a sandbox command or code execution.
+   *
+   * The command and code are not recorded: the enclosing tool span already carries the tool input,
+   * and the raw text can hold secrets. An error's message is recorded, as on tool spans.
+   * Parents to the current active span.
+   *
+   * @param options - Options for starting the sandbox execution span
+   * @returns The span, or null if span creation failed
+   */
+  startSandboxExecutionSpan(options: StartSandboxExecutionSpanOptions): Span | null {
+    try {
+      const operationName = `sandbox.${options.operation}`
+      const attributes = this._getCommonAttributes(operationName)
+      attributes['sandbox.type'] = options.sandboxType
+      if (options.language !== undefined) attributes['sandbox.language'] = options.language
+      if (options.timeout !== undefined) attributes['sandbox.timeout'] = options.timeout
+      return this._startSpan({ name: operationName, attributes, spanKind: SpanKind.INTERNAL })
+    } catch (error) {
+      logger.warn(`error=<${error}> | failed to start sandbox execution span`)
+      return null
+    }
+  }
+
+  /**
+   * End a sandbox execution span.
+   *
+   * A non-zero exit code leaves the span status OK: the sandbox ran the command, and the exit code
+   * is the command's own outcome. A cancellation leaves the status UNSET and records
+   * `strands.cancellation.type`, so it reads as neither success nor failure.
+   *
+   * @param span - The span to end, or null if span creation failed
+   * @param options - Options for ending the sandbox execution span
+   */
+  endSandboxExecutionSpan(span: Span | null, options: EndSandboxExecutionSpanOptions = {}): void {
+    if (!span) return
+    try {
+      if (options.cancellation) {
+        span.setAttributes({
+          'gen_ai.event.end_time': new Date().toISOString(),
+          'strands.cancellation.type': options.cancellation.name,
+        })
+        span.end()
+        return
+      }
+      const attributes: Record<string, AttributeValue> = {}
+      if (options.exitCode !== undefined) attributes['process.exit.code'] = options.exitCode
+      this._endSpan(span, attributes, options.error)
+    } catch (err) {
+      logger.warn(`error=<${err}> | failed to end sandbox execution span`)
     }
   }
 

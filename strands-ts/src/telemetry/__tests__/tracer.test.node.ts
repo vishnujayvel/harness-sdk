@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeEach, afterEach, vi, type MockInstance } from 'vitest'
-import type { Span, SpanAttributeValue } from '@opentelemetry/api'
+import type { Context, Span, SpanAttributeValue } from '@opentelemetry/api'
 import { SpanKind, SpanStatusCode, trace, context } from '@opentelemetry/api'
 import { Tracer } from '../tracer.js'
 import { logger } from '../../logging/index.js'
@@ -17,19 +17,13 @@ import {
 import { MockSpan, eventAttr } from '../../__fixtures__/mock-span.js'
 import { textMessage } from '../../__fixtures__/agent-helpers.js'
 
-// Partial mock: keep real SpanStatusCode, isSpanContextValid, etc., replace context and trace
-vi.mock('@opentelemetry/api', async (importOriginal) => {
-  const actual = (await importOriginal()) as typeof import('@opentelemetry/api')
-  return {
-    ...actual,
-    context: { active: vi.fn(() => ({})), with: vi.fn((_ctx: unknown, fn: () => unknown) => fn()) },
-    trace: {
-      getTracer: vi.fn(),
-      setSpan: vi.fn(),
-      getActiveSpan: vi.fn(),
-    },
-  }
-})
+// Spy on the API singletons rather than mocking the module: the unit-test setup file imports the
+// tracer (through the sandbox default) before this file could register a module mock.
+vi.spyOn(context, 'active').mockImplementation(() => ({}) as Context)
+vi.spyOn(context, 'with').mockImplementation(((_ctx: unknown, fn: () => unknown) => fn()) as typeof context.with)
+vi.spyOn(trace, 'getTracer')
+vi.spyOn(trace, 'setSpan').mockReturnValue(undefined as never)
+vi.spyOn(trace, 'getActiveSpan').mockReturnValue(undefined)
 
 describe('Tracer', () => {
   let mockSpan: MockSpan
@@ -957,6 +951,78 @@ describe('Tracer', () => {
       const tracer = new Tracer()
 
       expect(() => tracer.endAgentLoopSpan(null)).not.toThrow()
+    })
+  })
+
+  describe('sandbox execution spans', () => {
+    it('startSandboxExecutionSpan records the operation, sandbox class, language and timeout', () => {
+      const tracer = new Tracer()
+
+      tracer.startSandboxExecutionSpan({
+        operation: 'execute_code',
+        sandboxType: 'DockerSandbox',
+        language: 'python',
+        timeout: 1.5,
+      })
+
+      const [spanName, options] = getStartSpanCall()
+      expect(spanName).toBe('sandbox.execute_code')
+      expect(options.attributes).toStrictEqual({
+        'gen_ai.operation.name': 'sandbox.execute_code',
+        'gen_ai.system': 'strands-agents',
+        'sandbox.type': 'DockerSandbox',
+        'sandbox.language': 'python',
+        'sandbox.timeout': 1.5,
+      })
+    })
+
+    it('endSandboxExecutionSpan records a non-zero exit code with status OK', () => {
+      const tracer = new Tracer()
+      const span = tracer.startSandboxExecutionSpan({ operation: 'execute', sandboxType: 'SshSandbox' })
+
+      tracer.endSandboxExecutionSpan(span, { exitCode: 2 })
+
+      expect(mockSpan.calls.setAttributes).toStrictEqual([
+        { attributes: { 'gen_ai.event.end_time': expect.any(String), 'process.exit.code': 2 } },
+      ])
+      expect(mockSpan.calls.setStatus).toStrictEqual([{ status: { code: SpanStatusCode.OK } }])
+      expect(mockSpan.calls.end).toHaveLength(1)
+    })
+
+    it('endSandboxExecutionSpan records an error with status ERROR', () => {
+      const tracer = new Tracer()
+      const span = tracer.startSandboxExecutionSpan({ operation: 'execute', sandboxType: 'SshSandbox' })
+      const error = new Error('connection lost')
+
+      tracer.endSandboxExecutionSpan(span, { error })
+
+      expect(mockSpan.calls.setAttribute).toContainEqual({ key: 'error.type', value: 'Error' })
+      expect(mockSpan.calls.setStatus).toStrictEqual([
+        { status: { code: SpanStatusCode.ERROR, message: 'connection lost' } },
+      ])
+      expect(mockSpan.calls.recordException).toStrictEqual([{ exception: error, time: undefined }])
+      expect(mockSpan.calls.end).toHaveLength(1)
+    })
+
+    it('endSandboxExecutionSpan records a cancellation without setting a status', () => {
+      const tracer = new Tracer()
+      const span = tracer.startSandboxExecutionSpan({ operation: 'execute', sandboxType: 'SshSandbox' })
+      const cancellation = new Error('Execution aborted')
+      cancellation.name = 'SandboxAbortError'
+
+      tracer.endSandboxExecutionSpan(span, { cancellation })
+
+      expect(mockSpan.calls.setAttributes).toStrictEqual([
+        {
+          attributes: {
+            'gen_ai.event.end_time': expect.any(String),
+            'strands.cancellation.type': 'SandboxAbortError',
+          },
+        },
+      ])
+      expect(mockSpan.calls.setStatus).toHaveLength(0)
+      expect(mockSpan.calls.recordException).toHaveLength(0)
+      expect(mockSpan.calls.end).toHaveLength(1)
     })
   })
 
