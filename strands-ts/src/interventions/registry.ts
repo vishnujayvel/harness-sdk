@@ -20,7 +20,7 @@ import { normalizeError } from '../errors.js'
 
 type LifecycleMethod = 'beforeInvocation' | 'beforeToolCall' | 'afterToolCall' | 'beforeModelCall' | 'afterModelCall'
 
-// Span attribute values match the Python SDK, whose lifecycle method names are snake_case.
+// Span attribute values follow OTel's snake_case enum convention, so both SDKs' traces query alike.
 const LIFECYCLE_EVENT_NAME: Record<LifecycleMethod, string> = {
   beforeInvocation: 'before_invocation',
   beforeToolCall: 'before_tool_call',

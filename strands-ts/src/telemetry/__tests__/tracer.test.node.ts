@@ -1024,6 +1024,23 @@ describe('Tracer', () => {
       expect(mockSpan.calls.recordException).toHaveLength(0)
       expect(mockSpan.calls.end).toHaveLength(1)
     })
+
+    it('endSandboxExecutionSpan still ends a cancelled span when recording the cancellation fails', () => {
+      const warnSpy = vi.spyOn(logger, 'warn').mockImplementation(() => {})
+      const tracer = new Tracer()
+      const span = tracer.startSandboxExecutionSpan({ operation: 'execute', sandboxType: 'SshSandbox' })
+      vi.spyOn(mockSpan, 'setAttributes').mockImplementation(() => {
+        throw new Error('exporter rejected attributes')
+      })
+
+      tracer.endSandboxExecutionSpan(span, { cancellation: new Error('Execution aborted') })
+
+      expect(mockSpan.calls.end).toHaveLength(1)
+      expect(warnSpy).toHaveBeenCalledWith(
+        'error=<Error: exporter rejected attributes> | failed to record span cancellation'
+      )
+      warnSpy.mockRestore()
+    })
   })
 
   describe('intervention spans', () => {

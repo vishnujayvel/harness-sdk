@@ -1043,11 +1043,7 @@ export class Tracer {
     if (!span) return
     try {
       if (options.cancellation) {
-        span.setAttributes({
-          'gen_ai.event.end_time': new Date().toISOString(),
-          'strands.cancellation.type': options.cancellation.name,
-        })
-        span.end()
+        this._endSpanWithCancellation(span, options.cancellation)
         return
       }
       const attributes: Record<string, AttributeValue> = {}
@@ -1107,11 +1103,7 @@ export class Tracer {
     if (!span) return
     try {
       if (options.cancellation) {
-        span.setAttributes({
-          'gen_ai.event.end_time': new Date().toISOString(),
-          'strands.cancellation.type': options.cancellation.name,
-        })
-        span.end()
+        this._endSpanWithCancellation(span, options.cancellation)
         return
       }
       const { action } = options
@@ -1262,6 +1254,23 @@ export class Tracer {
     }
 
     return span
+  }
+
+  /**
+   * End a cancelled span without a status, recording `strands.cancellation.type` so it reads as
+   * neither success nor failure.
+   */
+  private _endSpanWithCancellation(span: Span, cancellation: Error): void {
+    try {
+      span.setAttributes({
+        'gen_ai.event.end_time': new Date().toISOString(),
+        'strands.cancellation.type': cancellation.name,
+      })
+    } catch (err) {
+      logger.warn(`error=<${err}> | failed to record span cancellation`)
+    } finally {
+      span.end()
+    }
   }
 
   /**
