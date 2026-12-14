@@ -170,7 +170,7 @@ export interface EndNodeSpanOptions {
  * Options for starting a memory search span.
  */
 export interface StartMemorySearchSpanOptions {
-  /** The search query, recorded verbatim as a span event. */
+  /** The search query, recorded verbatim as a span event (`gen_ai.memory.query.text` under the latest conventions). */
   query: string
   /** Names of the stores being searched. */
   storeNames: string[]
@@ -182,7 +182,7 @@ export interface StartMemorySearchSpanOptions {
  * Options for ending a memory search span.
  */
 export interface EndMemorySearchSpanOptions {
-  /** The retrieved memory entries, recorded as a span event. */
+  /** The retrieved memory entries, recorded as a span event (`gen_ai.memory.records` under the latest conventions). */
   entries?: MemoryEntry[]
   /** Number of stores whose search rejected (logged and skipped). */
   storeFailureCount?: number

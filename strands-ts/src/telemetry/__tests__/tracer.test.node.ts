@@ -1,6 +1,6 @@
 import { describe, it, expect, beforeEach, afterEach, vi, type MockInstance } from 'vitest'
 import type { Span, SpanAttributeValue } from '@opentelemetry/api'
-import { SpanStatusCode, trace, context } from '@opentelemetry/api'
+import { SpanKind, SpanStatusCode, trace, context } from '@opentelemetry/api'
 import { Tracer } from '../tracer.js'
 import { logger } from '../../logging/index.js'
 import {
@@ -1576,6 +1576,117 @@ describe('Tracer', () => {
         status: { code: SpanStatusCode.ERROR, message: 'store missing' },
       })
       expect(mockSpan.calls.recordException).toContainEqual({ exception: error, time: undefined })
+    })
+
+    describe('under the latest conventions', () => {
+      beforeEach(() => {
+        vi.stubEnv('OTEL_SEMCONV_STABILITY_OPT_IN', 'gen_ai_latest_experimental')
+      })
+
+      it('startMemorySearchSpan follows the search_memory memory span convention', () => {
+        const tracer = new Tracer()
+
+        tracer.startMemorySearchSpan({ query: 'dark mode preference', storeNames: ['personal'], maxSearchResults: 5 })
+
+        const [spanName, options] = mockStartSpan.mock.calls[0] as [
+          string,
+          { kind: SpanKind; attributes: Record<string, SpanAttributeValue> },
+        ]
+        expect(spanName).toBe('search_memory')
+        expect(options.kind).toBe(SpanKind.INTERNAL)
+        expect(options.attributes).toStrictEqual({
+          'gen_ai.operation.name': 'search_memory',
+          'gen_ai.provider.name': 'strands-agents',
+          'memory.store.names': JSON.stringify(['personal']),
+          'memory.store.count': 1,
+          'memory.max_search_results': 5,
+          'gen_ai.memory.store.id': 'personal',
+          'gen_ai.memory.query.text': 'dark mode preference',
+        })
+        expect(mockSpan.calls.addEvent).toHaveLength(0)
+      })
+
+      it.each([
+        { storeNames: ['personal', 'team'], expStoreId: undefined },
+        { storeNames: ['personal', 'personal'], expStoreId: 'personal' },
+        { storeNames: [], expStoreId: undefined },
+      ])('sets gen_ai.memory.store.id only for exactly one store: $storeNames', ({ storeNames, expStoreId }) => {
+        const tracer = new Tracer()
+
+        tracer.startMemorySearchSpan({ query: 'q', storeNames })
+
+        const [, options] = getStartSpanCall()
+        expect(options.attributes['gen_ai.memory.store.id']).toBe(expStoreId)
+      })
+
+      it('endMemorySearchSpan records results as gen_ai.memory.* attributes, not an event', () => {
+        const tracer = new Tracer()
+        const span = tracer.startMemorySearchSpan({ query: 'q', storeNames: ['personal', 'team'] })
+
+        tracer.endMemorySearchSpan(span, {
+          entries: [
+            { content: 'user prefers dark mode', storeName: 'personal', metadata: { score: 0.9 } },
+            { content: 'no store or metadata' },
+          ],
+          storeFailureCount: 1,
+        })
+
+        expect(mockSpan.calls.addEvent).toHaveLength(0)
+        expect(mockSpan.calls.setAttributes).toStrictEqual([
+          {
+            attributes: {
+              'gen_ai.event.end_time': expect.any(String),
+              'memory.result.count': 2,
+              'memory.store.failure_count': 1,
+              'gen_ai.memory.record.count': 2,
+              'gen_ai.memory.records': JSON.stringify([
+                { content: 'user prefers dark mode', store_name: 'personal', metadata: { score: 0.9 } },
+                { content: 'no store or metadata' },
+              ]),
+            },
+          },
+        ])
+        expect(mockSpan.calls.setStatus).toStrictEqual([{ status: { code: SpanStatusCode.OK } }])
+      })
+
+      it('endMemorySearchSpan on error records error.type and no gen_ai.memory.* result attributes', () => {
+        const tracer = new Tracer()
+        const span = tracer.startMemorySearchSpan({ query: 'q', storeNames: ['personal'] })
+        const error = new Error("store 'missing' not found")
+
+        tracer.endMemorySearchSpan(span, { error })
+
+        expect(mockSpan.calls.setAttributes).toStrictEqual([
+          {
+            attributes: {
+              'gen_ai.event.end_time': expect.any(String),
+              'memory.result.count': 0,
+              'memory.store.failure_count': 0,
+            },
+          },
+        ])
+        expect(mockSpan.calls.setAttribute).toContainEqual({ key: 'error.type', value: 'Error' })
+        expect(mockSpan.calls.setStatus).toStrictEqual([
+          { status: { code: SpanStatusCode.ERROR, message: "store 'missing' not found" } },
+        ])
+      })
+
+      it.each([
+        { name: 'gen_ai_span_attributes_only', optIn: 'gen_ai_latest_experimental,gen_ai_span_attributes_only' },
+        { name: 'Langfuse', optIn: 'gen_ai_latest_experimental', langfuse: true },
+      ])('never writes a bare content attribute or an event with $name', ({ optIn, langfuse }) => {
+        vi.stubEnv('OTEL_SEMCONV_STABILITY_OPT_IN', optIn)
+        if (langfuse) vi.stubEnv('OTEL_EXPORTER_OTLP_ENDPOINT', 'https://cloud.langfuse.com/api/public/otel')
+        const tracer = new Tracer()
+
+        const span = tracer.startMemorySearchSpan({ query: 'q', storeNames: ['personal'] })
+        tracer.endMemorySearchSpan(span, { entries: [{ content: 'c', storeName: 'personal' }] })
+
+        const [, options] = getStartSpanCall()
+        expect(options.attributes).not.toHaveProperty('content')
+        expect(mockSpan.calls.addEvent).toHaveLength(0)
+        expect(mockSpan.calls.setAttribute.map((call) => call.key)).not.toContain('content')
+      })
     })
 
     it('startMemoryAddSpan records content as an event', () => {

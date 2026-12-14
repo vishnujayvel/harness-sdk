@@ -768,18 +768,32 @@ export class Tracer {
    * record their inputs. Memory payloads may contain user PII; suppress span content at the
    * exporter or processor when that is a concern. Parents to the current active span.
    *
+   * Under the latest GenAI conventions the span follows the `search_memory` memory span convention
+   * instead: it is named `search_memory`, records the query in the `gen_ai.memory.query.text`
+   * attribute rather than an event, and sets `gen_ai.memory.store.id` (the Strands store name) when
+   * exactly one store is searched. The span is INTERNAL because it covers the manager's logical
+   * search across all targeted stores, not a single call to one backend.
+   *
    * @param options - Options for starting the memory search span
    */
   startMemorySearchSpan(options: StartMemorySearchSpanOptions): Span | null {
     try {
-      const attributes = this._getCommonAttributes('memory.search')
+      const operationName = this._useLatestConventions ? 'search_memory' : 'memory.search'
+      const attributes = this._getCommonAttributes(operationName)
       attributes['memory.store.names'] = JSON.stringify(options.storeNames, jsonReplacer)
       attributes['memory.store.count'] = options.storeNames.length
       if (options.maxSearchResults !== undefined) attributes['memory.max_search_results'] = options.maxSearchResults
 
-      const span = this._startSpan({ name: 'memory.search', attributes, spanKind: SpanKind.INTERNAL })
-      this._addEvent(span, 'memory.query', { content: options.query }, this._spanAttributesOnly)
-      return span
+      if (!this._useLatestConventions) {
+        const span = this._startSpan({ name: operationName, attributes, spanKind: SpanKind.INTERNAL })
+        this._addEvent(span, 'memory.query', { content: options.query }, this._spanAttributesOnly)
+        return span
+      }
+
+      const uniqueStoreNames = new Set(options.storeNames)
+      if (uniqueStoreNames.size === 1) attributes['gen_ai.memory.store.id'] = options.storeNames[0]!
+      attributes['gen_ai.memory.query.text'] = options.query
+      return this._startSpan({ name: operationName, attributes, spanKind: SpanKind.INTERNAL })
     } catch (error) {
       logger.warn(`error=<${error}> | failed to start memory search span`)
       return null
@@ -792,6 +806,11 @@ export class Tracer {
    * Per-store failures are logged and skipped by the manager, so a non-zero `storeFailureCount`
    * still ends the span OK; only `error` marks it as failed.
    *
+   * Under the latest GenAI conventions a successful search records `gen_ai.memory.record.count`
+   * and the entries in the `gen_ai.memory.records` attribute instead of the `memory.results` event.
+   * Each record carries `content` plus `store_name` and `metadata` when set; the spec's `id` and
+   * `score` fields are absent because `MemoryEntry` does not carry them.
+   *
    * @param span - The span to end, or null if span creation failed
    * @param options - Options for ending the memory search span
    */
@@ -803,24 +822,34 @@ export class Tracer {
         'memory.result.count': entries.length,
         'memory.store.failure_count': options.storeFailureCount ?? 0,
       }
-      if (!options.error) {
+      if (options.error) {
+        this._endSpan(span, attributes, options.error)
+        return
+      }
+      if (!this._useLatestConventions) {
+        const records = entries.map((entry) => ({
+          content: entry.content,
+          storeName: entry.storeName,
+          metadata: entry.metadata,
+        }))
         this._addEvent(
           span,
           'memory.results',
-          {
-            content: JSON.stringify(
-              entries.map((entry) => ({
-                content: entry.content,
-                storeName: entry.storeName,
-                metadata: entry.metadata,
-              })),
-              jsonReplacer
-            ),
-          },
+          { content: JSON.stringify(records, jsonReplacer) },
           this._spanAttributesOnly
         )
+        this._endSpan(span, attributes)
+        return
       }
-      this._endSpan(span, attributes, options.error)
+      // Keys match the Python SDK so both emit one record shape; JSON.stringify drops unset fields.
+      const records = entries.map((entry) => ({
+        content: entry.content,
+        store_name: entry.storeName,
+        metadata: entry.metadata,
+      }))
+      attributes['gen_ai.memory.record.count'] = entries.length
+      attributes['gen_ai.memory.records'] = JSON.stringify(records, jsonReplacer)
+      this._endSpan(span, attributes)
     } catch (err) {
       logger.warn(`error=<${err}> | failed to end memory search span`)
     }
