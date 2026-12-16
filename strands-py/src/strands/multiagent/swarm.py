@@ -64,6 +64,8 @@ from .base import (
     NodeResult,
     Status,
     _accumulate_cache_usage,
+    _call_baseline,
+    _call_usage,
     _parse_metrics,
     _parse_usage,
 )
@@ -1047,6 +1049,7 @@ class Swarm(MultiAgentBase):
             # Execute node with streaming
             node.reset_executor_state()
 
+            baseline = _call_baseline(node.executor)
             # Stream agent events with node context and capture final result
             result = None
             async for event in node.executor.stream_async(
@@ -1066,9 +1069,7 @@ class Swarm(MultiAgentBase):
             status = Status.INTERRUPTED if result.stop_reason == "interrupt" else Status.COMPLETED
 
             # Create NodeResult with extracted metrics
-            result_metrics = getattr(result, "metrics", None)
-            usage = getattr(result_metrics, "accumulated_usage", Usage(inputTokens=0, outputTokens=0, totalTokens=0))
-            metrics = getattr(result_metrics, "accumulated_metrics", Metrics(latencyMs=execution_time))
+            usage, metrics = _call_usage(getattr(result, "metrics", None), baseline, execution_time)
 
             # A limit stop fails the node (keeping its usage) so the swarm never treats a
             # truncated answer as complete.
