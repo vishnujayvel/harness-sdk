@@ -442,7 +442,7 @@ export class Swarm implements MultiAgent {
       if (execTimeoutHandle !== undefined) clearTimeout(execTimeoutHandle)
       this._tracer.endMultiAgentSpan(multiAgentSpan, {
         duration: Date.now() - state.startTime,
-        ...(result && { usage: result.usage }),
+        ...(result && { usage: result.usage, content: result.content }),
         ...(caughtError && { error: caughtError }),
       })
 

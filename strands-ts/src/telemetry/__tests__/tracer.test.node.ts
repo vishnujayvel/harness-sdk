@@ -1304,6 +1304,43 @@ describe('Tracer', () => {
     })
   })
 
+  describe('endMultiAgentSpan', () => {
+    it('records the result content as the span output', () => {
+      const tracer = new Tracer()
+      const span = tracer.startMultiAgentSpan({ orchestratorId: 'team', orchestratorType: 'swarm' })
+
+      tracer.endMultiAgentSpan(span, { content: [new TextBlock('the answer')] })
+
+      const choiceEvents = mockSpan.getEvents('gen_ai.choice')
+      expect(choiceEvents).toHaveLength(1)
+      expect(eventAttr(choiceEvents[0]!, 'message')).toBe('the answer')
+    })
+
+    it('records the result content as the span output with latest conventions', () => {
+      vi.stubEnv('OTEL_SEMCONV_STABILITY_OPT_IN', 'gen_ai_latest_experimental')
+      const tracer = new Tracer()
+      const span = tracer.startMultiAgentSpan({ orchestratorId: 'flow', orchestratorType: 'graph' })
+
+      tracer.endMultiAgentSpan(span, { content: [new TextBlock('the answer')] })
+
+      const outputEvent = mockSpan
+        .getEvents('gen_ai.client.inference.operation.details')
+        .find((e) => eventAttr(e, 'gen_ai.output.messages'))
+      expect(JSON.parse(eventAttr(outputEvent!, 'gen_ai.output.messages'))).toStrictEqual([
+        { role: 'assistant', parts: [{ type: 'text', content: 'the answer' }], finish_reason: 'end_turn' },
+      ])
+    })
+
+    it('records no output when the result has no content', () => {
+      const tracer = new Tracer()
+      const span = tracer.startMultiAgentSpan({ orchestratorId: 'empty', orchestratorType: 'graph' })
+
+      tracer.endMultiAgentSpan(span, { content: [] })
+
+      expect(mockSpan.getEvents('gen_ai.choice')).toStrictEqual([])
+    })
+  })
+
   describe('usage on model spans only', () => {
     const usage = { inputTokens: 10, outputTokens: 20, totalTokens: 30 }
     const usageKeys = (): string[] =>

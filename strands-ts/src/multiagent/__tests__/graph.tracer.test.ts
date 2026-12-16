@@ -89,6 +89,7 @@ describe('Graph tracer integration', () => {
       expect(endOpts).toEqual({
         duration: expect.any(Number),
         usage: { inputTokens: 0, outputTokens: 0, totalTokens: 0 },
+        content: [new TextBlock('reply')],
       })
       expect(endOpts.duration).toBeGreaterThanOrEqual(0)
     })

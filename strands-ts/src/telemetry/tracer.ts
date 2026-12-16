@@ -701,6 +701,7 @@ export class Tracer {
       const attributes: Record<string, AttributeValue> = {}
       if (options.duration !== undefined) attributes['gen_ai.agent.execution_time'] = options.duration
       if (options.usage && !this._usageOnModelSpansOnly) this._setUsageAttributes(attributes, options.usage)
+      if (options.content?.length) this._addResponseEvent(span, { content: options.content })
 
       this._endSpan(span, attributes, options.error)
     } catch (err) {
@@ -1279,7 +1280,7 @@ export class Tracer {
   /**
    * Add response event to a span.
    */
-  private _addResponseEvent(span: Span, response: Message, stopReason?: string): void {
+  private _addResponseEvent(span: Span, response: Pick<Message, 'content'>, stopReason?: string): void {
     try {
       const finishReason = stopReason || 'end_turn'
 

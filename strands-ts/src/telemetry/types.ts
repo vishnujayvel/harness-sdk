@@ -3,7 +3,7 @@
  */
 
 import type { AttributeValue, SpanContext } from '@opentelemetry/api'
-import type { Message, SystemPrompt, ToolResultBlock } from '../types/messages.js'
+import type { ContentBlock, Message, SystemPrompt, ToolResultBlock } from '../types/messages.js'
 import type { InvokeArgs } from '../types/agent.js'
 import type { ToolSpec, ToolUse } from '../tools/types.js'
 import type { Usage, Metrics } from '../models/streaming.js'
@@ -138,6 +138,8 @@ export interface EndMultiAgentSpanOptions {
   duration?: number | undefined
   /** Aggregated token usage across all node executions. */
   usage?: Usage | undefined
+  /** Final content of the orchestration, recorded as the span's output. */
+  content?: ContentBlock[] | undefined
 }
 
 /**
