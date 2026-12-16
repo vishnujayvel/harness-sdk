@@ -4,13 +4,20 @@ import { AgentPrinter } from '../../agent/printer.js'
 import { MockMessageModel } from '../../__fixtures__/mock-message-model.js'
 import { MockSnapshotStorage } from '../../__fixtures__/mock-storage-provider.js'
 import { collectGenerator } from '../../__fixtures__/model-test-helpers.js'
-import { createCancellableAgent } from '../../__fixtures__/agent-helpers.js'
-import { AfterNodeCallEvent, BeforeNodeCallEvent, MultiAgentInitializedEvent } from '../events.js'
+import { createCancellableAgent, createSlowToolAgent } from '../../__fixtures__/agent-helpers.js'
+import {
+  AfterMultiAgentInvocationEvent,
+  AfterNodeCallEvent,
+  BeforeNodeCallEvent,
+  MultiAgentInitializedEvent,
+} from '../events.js'
+import type { MultiAgentStreamEvent } from '../events.js'
 import { z } from 'zod'
 import { ReasoningBlock, TextBlock, ToolUseBlock, type ContentBlockData } from '../../types/messages.js'
 import { STRUCTURED_OUTPUT_TOOL_NAME } from '../../tools/structured-output-tool.js'
 import { createMockTool } from '../../__fixtures__/tool-helpers.js'
-import { Status, MultiAgentState } from '../state.js'
+import { Status, MultiAgentState, type MultiAgentResult } from '../state.js'
+import type { InvokableAgent } from '../../types/agent.js'
 import { AgentNode, MultiAgentNode } from '../nodes.js'
 import { Graph } from '../graph.js'
 import { SessionManager } from '../../session/session-manager.js'
@@ -702,6 +709,65 @@ describe('Graph', () => {
       await expect(graph.invoke('go')).rejects.toThrow(/node_timeout=<20>, node_id=<slow>/)
     })
 
+    it.each([
+      ['an agent that returns when cancelled', () => createSlowToolAgent('slow')],
+      ['an agent that throws when cancelled', () => createCancellableAgent('slow', 100)],
+    ])('records a FAILED result for a node that exceeds nodeTimeout with %s', async (_, makeSlowAgent) => {
+      const graph = new Graph({ nodes: [makeSlowAgent()], edges: [], nodeTimeout: 20 })
+      let finalState: MultiAgentState | undefined
+      graph.addHook(AfterMultiAgentInvocationEvent, (event) => {
+        finalState = event.state
+      })
+      const events: MultiAgentStreamEvent[] = []
+
+      await expect(
+        (async () => {
+          for await (const event of graph.stream('go')) events.push(event)
+        })()
+      ).rejects.toThrow(/node_timeout=<20>, node_id=<slow>/)
+
+      const failed = expect.objectContaining({
+        nodeId: 'slow',
+        status: Status.FAILED,
+        error: expect.objectContaining({ message: expect.stringMatching(/node_timeout=<20>, node_id=<slow>/) }),
+      })
+      expect(finalState!.results).toEqual([failed])
+      expect(finalState!.node('slow')!.status).toBe(Status.FAILED)
+      expect(events.filter((e) => e.type === 'nodeResultEvent')).toEqual([expect.objectContaining({ result: failed })])
+      expect(events.filter((e) => e.type === 'afterNodeCallEvent')).toEqual([
+        expect.objectContaining({ nodeId: 'slow', error: finalState!.results[0]!.error }),
+      ])
+    })
+
+    it('completes a node that finished before nodeTimeout while its consumer was still reading', async () => {
+      const graph = new Graph({ nodes: [makeAgent('a')], edges: [], nodeTimeout: 20 })
+
+      let result: MultiAgentResult | undefined
+      for await (const event of graph.stream('go')) {
+        if (event.type === 'nodeResultEvent') await new Promise((resolve) => setTimeout(resolve, 50))
+        if (event.type === 'multiAgentResultEvent') result = event.result
+      }
+
+      expect(result!.status).toBe(Status.COMPLETED)
+      expect(result!.results).toEqual([expect.objectContaining({ nodeId: 'a', status: Status.COMPLETED })])
+    })
+
+    it('keeps a nested orchestrator node timeout as a FAILED node result of the outer graph', async () => {
+      const inner = new Graph({ id: 'inner', nodes: [createSlowToolAgent('slow')], edges: [], nodeTimeout: 20 })
+      const graph = new Graph({ nodes: [inner], edges: [] })
+
+      const result = await graph.invoke('go')
+
+      expect(result.status).toBe(Status.FAILED)
+      expect(result.results).toEqual([
+        expect.objectContaining({
+          nodeId: 'inner',
+          status: Status.FAILED,
+          error: expect.objectContaining({ message: expect.stringMatching(/node_timeout=<20>, node_id=<slow>/) }),
+        }),
+      ])
+    })
+
     it('applies per-node timeout over nodeTimeout', async () => {
       const graph = new Graph({
         nodes: [{ agent: createCancellableAgent('slow', 100), timeout: 15 }],
@@ -1147,6 +1213,26 @@ describe('Graph', () => {
       // A and B should appear once each (not re-executed)
       expect(completedIds.filter((id) => id === 'a')).toHaveLength(1)
       expect(completedIds.filter((id) => id === 'b')).toHaveLength(1)
+    })
+
+    it('re-runs a node that timed out instead of treating it as completed', async () => {
+      const storage = new MockSnapshotStorage()
+      const makeGraph = (b: InvokableAgent): Graph =>
+        new Graph({
+          id: 'my-graph',
+          nodes: [makeAgent('a', 'a-reply'), { agent: b, timeout: 20 }],
+          edges: [['a', 'b']],
+          plugins: [makeSessionManager(storage)],
+        })
+
+      await expect(makeGraph(createSlowToolAgent('b')).invoke('start')).rejects.toThrow(/node_id=<b>/)
+      const result = await makeGraph(makeAgent('b', 'b-reply')).invoke('start')
+
+      expect(result.results.map((r) => [r.nodeId, r.status])).toStrictEqual([
+        ['a', Status.COMPLETED],
+        ['b', Status.FAILED],
+        ['b', Status.COMPLETED],
+      ])
     })
 
     it('starts fresh when all nodes completed in the previous run', async () => {

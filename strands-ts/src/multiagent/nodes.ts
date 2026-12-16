@@ -3,7 +3,7 @@ import { AgentPrinter, type Printer } from '../agent/printer.js'
 import type { InvocationState, InvokableAgent, InvokeOptions, AgentStreamEvent } from '../types/agent.js'
 import type { InvocationContext } from '../agent/invocation-context.js'
 import type { MultiAgentInput, MultiAgentInvokeOptions } from './multiagent.js'
-import { dropStaleInterruptedResult } from './multiagent.js'
+import { dropStaleInterruptedResult, NodeTimeoutError } from './multiagent.js'
 import type { MultiAgentStreamEvent } from './events.js'
 import { NodeStreamUpdateEvent, NodeResultEvent } from './events.js'
 import { NodeResult, Status } from './state.js'
@@ -116,23 +116,29 @@ export abstract class Node {
     try {
       const update = yield* this.handle(input, state, resolvedOptions)
       const defaultStatus = update.interrupts && update.interrupts.length > 0 ? Status.INTERRUPTED : Status.COMPLETED
-      result = new NodeResult({
-        nodeId: this.id,
-        status: defaultStatus,
-        duration: Date.now() - nodeState.startTime,
-        content: [],
-        ...update,
-      })
+      result = applyNodeTimeout(
+        new NodeResult({
+          nodeId: this.id,
+          status: defaultStatus,
+          duration: Date.now() - nodeState.startTime,
+          content: [],
+          ...update,
+        }),
+        options?.cancelSignal
+      )
     } catch (error) {
       // Orchestrator cancellation (short-circuit or external) maps thrown errors to
       // CANCELLED — node was stopped, not broken.
       const status = options?.cancelSignal?.aborted ? Status.CANCELLED : Status.FAILED
-      result = new NodeResult({
-        nodeId: this.id,
-        status,
-        duration: Date.now() - nodeState.startTime,
-        error: normalizeError(error),
-      })
+      result = applyNodeTimeout(
+        new NodeResult({
+          nodeId: this.id,
+          status,
+          duration: Date.now() - nodeState.startTime,
+          error: normalizeError(error),
+        }),
+        options?.cancelSignal
+      )
       if (status === Status.FAILED) {
         logger.warn(`node_id=<${this.id}>, error=<${result.error?.message}> | node execution failed`)
       }
@@ -170,6 +176,22 @@ export abstract class Node {
     state: MultiAgentState,
     options?: NodeInputOptions
   ): AsyncGenerator<MultiAgentStreamEvent, NodeResultUpdate, undefined>
+}
+
+/**
+ * Replaces the result of a node whose cancel signal aborted with a {@link NodeTimeoutError}
+ * by a FAILED result carrying that error, keeping the duration and usage. Returns any other
+ * result unchanged.
+ */
+function applyNodeTimeout(result: NodeResult, cancelSignal?: AbortSignal): NodeResult {
+  if (!(cancelSignal?.reason instanceof NodeTimeoutError)) return result
+  return new NodeResult({
+    nodeId: result.nodeId,
+    status: Status.FAILED,
+    duration: result.duration,
+    error: cancelSignal.reason,
+    ...(result.usage && { usage: result.usage }),
+  })
 }
 
 /**

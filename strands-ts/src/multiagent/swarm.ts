@@ -14,6 +14,8 @@ import {
   extractResumeResponses,
   groupInterruptResponsesByNode,
   recordHookInterrupt,
+  NodeTimeoutError,
+  throwIfNodeTimedOut,
 } from './multiagent.js'
 import { InterruptError } from '../interrupt.js'
 import { isInterruptResponseContent } from '../types/interrupt.js'
@@ -510,7 +512,17 @@ export class Swarm implements MultiAgent {
 
     const nodeTimeout = node.timeout ?? this.config.nodeTimeout
     const timeoutController = Number.isFinite(nodeTimeout) ? new AbortController() : undefined
-    const timeoutHandle = timeoutController ? setTimeout(() => timeoutController.abort(), nodeTimeout) : undefined
+    const timeoutHandle = timeoutController
+      ? setTimeout(
+          () =>
+            timeoutController.abort(
+              new NodeTimeoutError(
+                `node_timeout=<${nodeTimeout}>, node_id=<${node.id}>, swarm_id=<${this.id}> | node exceeded wall-clock budget`
+              )
+            ),
+          nodeTimeout
+        )
+      : undefined
     const signals = [executionSignal, timeoutController?.signal].filter((s): s is AbortSignal => s !== undefined)
     const cancelSignal = signals.length > 0 ? AbortSignal.any(signals) : undefined
 
@@ -532,13 +544,8 @@ export class Swarm implements MultiAgent {
         next = await this._tracer.withSpanContext(nodeSpan, () => gen.next())
       }
 
-      if (timeoutController?.signal.aborted) {
-        throw new Error(
-          `node_timeout=<${nodeTimeout}>, node_id=<${node.id}>, swarm_id=<${this.id}> | node exceeded wall-clock budget`
-        )
-      }
-
       const result = next.value
+      throwIfNodeTimedOut(result, state, timeoutController?.signal)
       this._tracer.endNodeSpan(nodeSpan, { status: result.status, duration: result.duration, usage: result.usage })
       state.results.push(result)
 

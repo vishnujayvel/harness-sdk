@@ -12,6 +12,8 @@ import {
   extractResumeResponses,
   groupInterruptResponsesByNode,
   recordHookInterrupt,
+  NodeTimeoutError,
+  throwIfNodeTimedOut,
 } from './multiagent.js'
 import type { ContentBlock } from '../types/messages.js'
 import { TextBlock, contentBlockFromData } from '../types/messages.js'
@@ -556,7 +558,15 @@ export class Graph implements MultiAgent {
     const nodeTimeout = node instanceof AgentNode ? (node.timeout ?? this.config.nodeTimeout) : Infinity
     const nodeTimeoutController = Number.isFinite(nodeTimeout) ? new AbortController() : undefined
     const nodeTimeoutHandle = nodeTimeoutController
-      ? setTimeout(() => nodeTimeoutController.abort(), nodeTimeout)
+      ? setTimeout(
+          () =>
+            nodeTimeoutController.abort(
+              new NodeTimeoutError(
+                `node_timeout=<${nodeTimeout}>, node_id=<${node.id}>, graph_id=<${this.id}> | node exceeded wall-clock budget`
+              )
+            ),
+          nodeTimeout
+        )
       : undefined
     const signals = [executionSignal, nodeTimeoutController?.signal].filter((s): s is AbortSignal => s !== undefined)
     const cancelSignal = signals.length > 0 ? AbortSignal.any(signals) : undefined
@@ -575,13 +585,8 @@ export class Graph implements MultiAgent {
         next = await this._tracer.withSpanContext(nodeSpan, () => gen.next())
       }
 
-      if (nodeTimeoutController?.signal.aborted) {
-        throw new Error(
-          `node_timeout=<${nodeTimeout}>, node_id=<${node.id}>, graph_id=<${this.id}> | node exceeded wall-clock budget`
-        )
-      }
-
       const result = next.value
+      throwIfNodeTimedOut(result, state, nodeTimeoutController?.signal)
       this._tracer.endNodeSpan(nodeSpan, { status: result.status, duration: result.duration, usage: result.usage })
       queue.push({ type: 'result', node, result })
 

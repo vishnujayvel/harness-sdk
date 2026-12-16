@@ -173,6 +173,30 @@ export function groupInterruptResponsesByNode(
 }
 
 /**
+ * Abort reason an orchestrator gives a node's cancel signal when the node exceeds its
+ * wall-clock budget, so {@link Node.stream} records the run as FAILED with this error.
+ *
+ * @internal
+ */
+export class NodeTimeoutError extends Error {
+  constructor(message: string) {
+    super(message)
+    this.name = 'NodeTimeoutError'
+  }
+}
+
+/**
+ * Records a node result that the orchestrator's node timeout cut short and throws its
+ * timeout error, so a timed-out node is in `state.results`. No-op unless `timeoutSignal`
+ * aborted with the result's error.
+ */
+export function throwIfNodeTimedOut(result: NodeResult, state: MultiAgentState, timeoutSignal?: AbortSignal): void {
+  if (!timeoutSignal?.aborted || result.error !== timeoutSignal.reason) return
+  state.results.push(result)
+  throw result.error
+}
+
+/**
  * Removes a stale INTERRUPTED result for the given node from both per-node history
  * and the orchestrator-level aggregate so a fresh result (from resume or cancel)
  * replaces it cleanly. No-op if the node isn't in an INTERRUPTED state.

@@ -4,10 +4,12 @@
  */
 
 import { expect } from 'vitest'
-import type { Agent } from '../agent/agent.js'
+import { Agent } from '../agent/agent.js'
+import { MockMessageModel } from './mock-message-model.js'
+import { createMockTool } from './tool-helpers.js'
 import type { AgentResult, InvokableAgent, InvokeArgs, InvokeOptions } from '../types/agent.js'
 import type { StopReason } from '../types/messages.js'
-import { Message, TextBlock } from '../types/messages.js'
+import { Message, TextBlock, ToolResultBlock } from '../types/messages.js'
 import type { Role } from '../types/messages.js'
 import { StateStore } from '../state-store.js'
 import type { JSONValue } from '../types/json.js'
@@ -253,4 +255,20 @@ export function createCancellableAgent(
       return await this.invoke(args, options)
     },
   }
+}
+
+/**
+ * Creates an agent whose only tool sleeps past short node timeouts without polling its
+ * cancel signal, so a timed-out run returns `stopReason: 'cancelled'` instead of throwing.
+ */
+export function createSlowToolAgent(agentId: string): Agent {
+  // eslint-disable-next-line require-yield
+  const slowTool = createMockTool('slowTool', async function* (context) {
+    await new Promise((resolve) => setTimeout(resolve, 100))
+    return new ToolResultBlock({ toolUseId: context.toolUse.toolUseId, status: 'success', content: [] })
+  })
+  const model = new MockMessageModel()
+    .addTurn({ type: 'toolUseBlock', name: 'slowTool', toolUseId: 'tool-1', input: {} })
+    .addTurn({ type: 'textBlock', text: 'done' })
+  return new Agent({ model, tools: [slowTool], printer: false, id: agentId })
 }

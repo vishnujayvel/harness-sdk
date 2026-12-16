@@ -2,11 +2,13 @@ import { describe, expect, it, vi } from 'vitest'
 import { Agent } from '../../agent/agent.js'
 import { MockMessageModel } from '../../__fixtures__/mock-message-model.js'
 import { collectGenerator } from '../../__fixtures__/model-test-helpers.js'
-import { createCancellableAgent } from '../../__fixtures__/agent-helpers.js'
-import { BeforeNodeCallEvent, MultiAgentInitializedEvent } from '../events.js'
+import { createCancellableAgent, createSlowToolAgent } from '../../__fixtures__/agent-helpers.js'
+import { AfterMultiAgentInvocationEvent, BeforeNodeCallEvent, MultiAgentInitializedEvent } from '../events.js'
+import type { MultiAgentStreamEvent } from '../events.js'
 import type { JSONValue } from '../../types/json.js'
 import { TextBlock } from '../../types/messages.js'
-import { Status, MultiAgentState } from '../state.js'
+import { Status, MultiAgentState, type MultiAgentResult } from '../state.js'
+import type { InvokableAgent } from '../../types/agent.js'
 import { AgentNode } from '../nodes.js'
 import { Swarm } from '../swarm.js'
 import { SessionManager } from '../../session/session-manager.js'
@@ -415,6 +417,49 @@ describe('Swarm', () => {
       await expect(swarm.invoke('go')).rejects.toThrow(/node_timeout=<20>, node_id=<slow>/)
     })
 
+    it.each([
+      ['an agent that returns when cancelled', () => createSlowToolAgent('slow')],
+      ['an agent that throws when cancelled', () => createCancellableAgent('slow', 100)],
+    ])('records a FAILED result for a node that exceeds nodeTimeout with %s', async (_, makeAgent) => {
+      const swarm = new Swarm({ nodes: [makeAgent()], start: 'slow', nodeTimeout: 20 })
+      let finalState: MultiAgentState | undefined
+      swarm.addHook(AfterMultiAgentInvocationEvent, (event) => {
+        finalState = event.state
+      })
+      const events: MultiAgentStreamEvent[] = []
+
+      await expect(
+        (async () => {
+          for await (const event of swarm.stream('go')) events.push(event)
+        })()
+      ).rejects.toThrow(/node_timeout=<20>, node_id=<slow>/)
+
+      const failed = expect.objectContaining({
+        nodeId: 'slow',
+        status: Status.FAILED,
+        error: expect.objectContaining({ message: expect.stringMatching(/node_timeout=<20>, node_id=<slow>/) }),
+      })
+      expect(finalState!.results).toEqual([failed])
+      expect(finalState!.node('slow')!.status).toBe(Status.FAILED)
+      expect(events.filter((e) => e.type === 'nodeResultEvent')).toEqual([expect.objectContaining({ result: failed })])
+      expect(events.filter((e) => e.type === 'afterNodeCallEvent')).toEqual([
+        expect.objectContaining({ nodeId: 'slow', error: finalState!.results[0]!.error }),
+      ])
+    })
+
+    it('completes a node that finished before nodeTimeout while its consumer was still reading', async () => {
+      const swarm = new Swarm({ nodes: [createFinalAgent('a', 'done')], start: 'a', nodeTimeout: 20 })
+
+      let result: MultiAgentResult | undefined
+      for await (const event of swarm.stream('go')) {
+        if (event.type === 'nodeResultEvent') await new Promise((resolve) => setTimeout(resolve, 50))
+        if (event.type === 'multiAgentResultEvent') result = event.result
+      }
+
+      expect(result!.status).toBe(Status.COMPLETED)
+      expect(result!.results).toEqual([expect.objectContaining({ nodeId: 'a', status: Status.COMPLETED })])
+    })
+
     it('applies per-node timeout over nodeTimeout', async () => {
       const swarm = new Swarm({
         nodes: [{ agent: createCancellableAgent('slow', 100), timeout: 15 }],
@@ -782,6 +827,27 @@ describe('Swarm', () => {
       const texts = args.map((b) => b.text)
       expect(texts).toContainEqual('write this up')
       expect(texts).toContainEqual(expect.stringContaining(JSON.stringify(handoffContext, null, 2)))
+    })
+
+    it('restarts at the start node after a node timeout, like any failed node', async () => {
+      const storage = new MockSnapshotStorage()
+      const makeSwarm = (b: InvokableAgent): Swarm =>
+        new Swarm({
+          id: 'my-swarm',
+          nodes: [createHandoffAgent('a', { agentId: 'b', message: 'go to b' }), { agent: b, timeout: 20 }],
+          start: 'a',
+          plugins: [new SessionManager({ sessionId: 'test-session', storage: { snapshot: storage } })],
+        })
+
+      await expect(makeSwarm(createCancellableAgent('b', 100)).invoke('start')).rejects.toThrow(/node_id=<b>/)
+      const result = await makeSwarm(createFinalAgent('b', 'done by b')).invoke('start')
+
+      expect(result.results.map((r) => [r.nodeId, r.status])).toStrictEqual([
+        ['a', Status.COMPLETED],
+        ['b', Status.FAILED],
+        ['a', Status.COMPLETED],
+        ['b', Status.COMPLETED],
+      ])
     })
 
     it('starts fresh when the resume target agent was removed from the swarm', async () => {
