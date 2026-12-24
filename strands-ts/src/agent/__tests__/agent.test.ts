@@ -54,6 +54,9 @@ import { anyTrackingId } from '../../__fixtures__/message-helpers.js'
 import type { StreamOptions } from '../../index.js'
 import type { ModelStreamEvent } from '../../models/streaming.js'
 import { InMemoryStorage } from '../../storage/in-memory-storage.js'
+import { InterventionHandler } from '../../interventions/handler.js'
+import { HookOrder } from '../../hooks/types.js'
+import { guide, proceed, type Guide, type Proceed } from '../../interventions/actions.js'
 
 describe('Agent', () => {
   describe('stream', () => {
@@ -2615,6 +2618,135 @@ describe('Agent._redactLastUserMessage', () => {
       contextMessage,
       new Message({ role: 'assistant', content: [new TextBlock('INPUT BLOCKED!')], trackingId: anyTrackingId }),
     ])
+  })
+
+  // Regression guard for https://github.com/strands-agents/harness-sdk/issues/6275
+  describe('when an intervention handler appends Guide feedback after the prompt', () => {
+    const blockedTurn = async function* (): AsyncGenerator<ModelStreamEvent> {
+      yield { type: 'modelMessageStartEvent', role: 'assistant' }
+      yield { type: 'modelContentBlockStartEvent' }
+      yield { type: 'modelContentBlockDeltaEvent', delta: { type: 'textDelta', text: 'INPUT BLOCKED!' } }
+      yield { type: 'modelContentBlockStopEvent' }
+      yield { type: 'modelMessageStopEvent', stopReason: 'guardrailIntervened' }
+      yield { type: 'modelRedactionEvent', inputRedaction: { replaceContent: redactMessage } }
+    }
+
+    class GuideOnce extends InterventionHandler {
+      readonly name = 'guide-once'
+      private _guided = false
+      protected _guideOnce(): Proceed | Guide {
+        if (this._guided) return proceed()
+        this._guided = true
+        return guide('be concise')
+      }
+    }
+
+    class GuideBeforeModelCall extends GuideOnce {
+      override beforeModelCall(): Proceed | Guide {
+        return this._guideOnce()
+      }
+    }
+
+    class GuideAfterModelCall extends GuideOnce {
+      override afterModelCall(): Proceed | Guide {
+        return this._guideOnce()
+      }
+    }
+
+    const texts = (messages: Message[]): string[] =>
+      messages.flatMap((m) =>
+        m.content.map((b) => (b.type === 'toolResultBlock' ? (b.content[0] as TextBlock).text : (b as TextBlock).text))
+      )
+
+    it('redacts the prompt, not feedback from beforeModelCall', async () => {
+      const model = new TestModelProvider(blockedTurn)
+      const agent = new Agent({ model, printer: false, interventions: [new GuideBeforeModelCall()] })
+
+      await agent.invoke('tell me SECRET-PROMPT')
+
+      expect(texts(agent.messages)).toEqual([redactMessage, '[guide-once] be concise', 'INPUT BLOCKED!'])
+    })
+
+    it('redacts the prompt, not feedback from afterModelCall', async () => {
+      let call = 0
+      const model = new TestModelProvider(async function* () {
+        call++
+        if (call === 1) {
+          yield { type: 'modelMessageStartEvent', role: 'assistant' }
+          yield { type: 'modelContentBlockStartEvent' }
+          yield { type: 'modelContentBlockDeltaEvent', delta: { type: 'textDelta', text: 'first draft' } }
+          yield { type: 'modelContentBlockStopEvent' }
+          yield { type: 'modelMessageStopEvent', stopReason: 'endTurn' }
+          return
+        }
+        yield* blockedTurn()
+      })
+      const agent = new Agent({ model, printer: false, interventions: [new GuideAfterModelCall()] })
+
+      await agent.invoke('tell me SECRET-PROMPT')
+
+      // A retried response is not kept in history.
+      expect(texts(agent.messages)).toEqual([redactMessage, '[guide-once] be concise', 'INPUT BLOCKED!'])
+    })
+
+    it('redacts the tool result, not feedback, after a tool turn', async () => {
+      let call = 0
+      const model = new TestModelProvider(async function* () {
+        call++
+        if (call === 1) {
+          yield { type: 'modelMessageStartEvent', role: 'assistant' }
+          yield {
+            type: 'modelContentBlockStartEvent',
+            start: { type: 'toolUseStart', name: 'probe', toolUseId: 't1' },
+          }
+          yield { type: 'modelContentBlockDeltaEvent', delta: { type: 'toolUseInputDelta', input: '{}' } }
+          yield { type: 'modelContentBlockStopEvent' }
+          yield { type: 'modelMessageStopEvent', stopReason: 'toolUse' }
+          return
+        }
+        yield* blockedTurn()
+      })
+      class GuideOnSecondModelCall extends InterventionHandler {
+        readonly name = 'guide-once'
+        private _calls = 0
+        override beforeModelCall(): Proceed | Guide {
+          this._calls++
+          return this._calls === 2 ? guide('be concise') : proceed()
+        }
+      }
+      const agent = new Agent({
+        model,
+        printer: false,
+        tools: [createMockTool('probe', () => 'SECRET-RESULT')],
+        interventions: [new GuideOnSecondModelCall()],
+      })
+
+      await agent.invoke('call probe')
+
+      const toolResultMessage = agent.messages.find((m) => m.content.some((b) => b.type === 'toolResultBlock'))!
+      const toolResult = toolResultMessage.content.find((b) => b.type === 'toolResultBlock') as ToolResultBlock
+      expect(toolResult.toolUseId).toBe('t1')
+      expect(toolResult.content).toEqual([new TextBlock(redactMessage)])
+      expect(texts(agent.messages)).toContain('[guide-once] be concise')
+      expect(texts(agent.messages)).not.toContain('SECRET-RESULT')
+    })
+
+    it('still recognizes feedback after a hook replaces messages with clones', async () => {
+      const model = new TestModelProvider(blockedTurn)
+      const agent = new Agent({ model, printer: false, interventions: [new GuideBeforeModelCall()] })
+      agent.addHook(
+        BeforeModelCallEvent,
+        (event) => {
+          const clones = event.agent.messages.map((m) => m.clone())
+          event.agent.messages.splice(0, event.agent.messages.length, ...clones)
+        },
+        { order: HookOrder.SDK_LAST }
+      )
+
+      await agent.invoke('tell me SECRET-PROMPT')
+
+      expect(texts(agent.messages)).toEqual([redactMessage, '[guide-once] be concise', 'INPUT BLOCKED!'])
+    })
   })
 
   it('handles empty messages array gracefully', async () => {

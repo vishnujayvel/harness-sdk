@@ -29,6 +29,8 @@ type LifecycleMethod = 'beforeInvocation' | 'beforeToolCall' | 'afterToolCall' |
  */
 export class InterventionRegistry {
   private readonly _handlers: InterventionHandler[]
+  // Tracking ids of the Guide feedback messages this registry appended. Ids survive clone() and with().
+  private readonly _feedbackTrackingIds = new Set<string>()
 
   constructor(handlers: InterventionHandler[], hookRegistry: HookRegistry) {
     const seen = new Set<string>()
@@ -40,6 +42,29 @@ export class InterventionRegistry {
     }
     this._handlers = handlers
     this._registerHooks(hookRegistry)
+  }
+
+  /**
+   * Whether a message is Guide feedback that this registry appended, rather than caller input.
+   * Ids are kept in memory only, so feedback restored from a snapshot or session is not recognized by a new agent.
+   *
+   * @param message - The message to check
+   * @returns True if the registry appended this message as Guide feedback
+   * @internal
+   */
+  isFeedbackMessage(message: Message): boolean {
+    return this._feedbackTrackingIds.has(message.trackingId)
+  }
+
+  private _appendFeedback(messages: Message[], feedback: string): void {
+    // Drop ids of messages no longer in history, so the set stays bounded.
+    const present = new Set(messages.map((m) => m.trackingId))
+    for (const id of this._feedbackTrackingIds) {
+      if (!present.has(id)) this._feedbackTrackingIds.delete(id)
+    }
+    const message = new Message({ role: 'user', content: [new TextBlock(feedback)] })
+    this._feedbackTrackingIds.add(message.trackingId)
+    messages.push(message)
   }
 
   /** Registered handlers in registration order. */
@@ -161,7 +186,7 @@ export class InterventionRegistry {
         case 'guide':
           // Direct push bypasses MessageAddedEvent and conversation manager.
           // This matches what plugins can do today via event.agent.messages.
-          event.agent.messages.push(new Message({ role: 'user', content: [new TextBlock(action.feedback)] }))
+          this._appendFeedback(event.agent.messages, action.feedback)
           return false
         case 'transform':
           action.apply(event)
@@ -184,7 +209,7 @@ export class InterventionRegistry {
           // message won't trigger context management and could push the context over
           // the limit. LocalAgent doesn't expose a message-append method that goes
           // through the hook pipeline. This matches what plugins can do today.
-          event.agent.messages.push(new Message({ role: 'user', content: [new TextBlock(action.feedback)] }))
+          this._appendFeedback(event.agent.messages, action.feedback)
           return false
         case 'transform':
           action.apply(event)
