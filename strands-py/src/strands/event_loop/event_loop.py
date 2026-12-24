@@ -15,7 +15,7 @@ import logging
 import uuid
 import warnings
 from collections.abc import AsyncGenerator, Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, cast
 
 from opentelemetry import trace as trace_api
@@ -669,7 +669,7 @@ async def _handle_model_execution(
             yield ModelStopReason(stop_reason=stop_reason, message=message, usage=usage, metrics=metrics)
             break
 
-        finished_call = _FinishedCall()
+        finished_calls = _FinishedCalls()
         agent.tool_registry._apply_provider_refreshes_before_model_call()
         try:
             # Estimate input tokens for the upcoming model call (non-fatal)
@@ -787,7 +787,7 @@ async def _handle_model_execution(
                     InvokeModelStage,
                     middleware_context,
                     _make_invoke_model_terminal(
-                        agent, cycle_span, tracer, model_state_snapshot, invocation_context, finished_call
+                        agent, cycle_span, tracer, model_state_snapshot, invocation_context, finished_calls
                     ),
                 )
             ) as model_events:
@@ -801,6 +801,8 @@ async def _handle_model_execution(
                     "InvokeModelStage middleware chain did not yield a ModelStopReason. A Wrap handler must "
                     "forward the events from next_fn(context), or yield its own ModelStopReason to short-circuit."
                 )
+
+            finished_calls.settle(agent, stop_event)
 
             # Write the post-stream model state back to the agent. Skipped on error
             # (exception propagates and we never reach here), matching TS semantics.
@@ -818,8 +820,6 @@ async def _handle_model_execution(
             }
 
             if stop_reason == "tool_use" and not any("toolUse" in block for block in message["content"]):
-                # Meter the chain result, which middleware may have produced without calling the terminal.
-                finished_call.stop_event = stop_event
                 raise EmptyToolUseException()
 
             after_model_call_event = AfterModelCallEvent(
@@ -861,13 +861,11 @@ async def _handle_model_execution(
 
             break  # Success! Break out of retry loop
 
-        except InterruptException:
-            raise
-        except asyncio.CancelledError:
-            finished_call.meter(agent)
+        except (InterruptException, asyncio.CancelledError):
+            finished_calls.meter(agent)
             raise
         except Exception as e:
-            finished_call.meter(agent)
+            finished_calls.meter(agent)
             if raised_while_closing(e):
                 # The stream is being closed: no after-model hooks, retry or stop event.
                 raise
@@ -947,15 +945,28 @@ def _without_refused_output(message: Message, stop_reason: StopReason) -> Messag
 
 
 @dataclass
-class _FinishedCall:
-    """The call the terminal finished in one retry-loop pass, metered by the loop if something above it raises."""
+class _FinishedCalls:
+    """The calls the terminal finished in one retry-loop pass, and how the loop meters them."""
 
-    stop_event: ModelStopReason | None = None
+    stop_events: list[ModelStopReason] = field(default_factory=list)
 
     def meter(self, agent: "Agent") -> None:
-        if self.stop_event is not None:
-            agent.event_loop_metrics.update_usage(self.stop_event["stop"][2])
-            agent.event_loop_metrics.update_metrics(self.stop_event["stop"][3])
+        for stop_event in self.stop_events:
+            agent.event_loop_metrics.update_usage(stop_event["stop"][2])
+            agent.event_loop_metrics.update_metrics(stop_event["stop"][3])
+
+    def settle(self, agent: "Agent", result: ModelStopReason) -> None:
+        """Meter every call except the one ``result`` came from, and keep only ``result``.
+
+        The loop meters ``result`` when the cycle completes. A result with usage of its own, not a call's, is metered
+        instead of the calls: middleware may have rebuilt or summed their usage.
+        """
+        returned = result["stop"][2:]
+        reported = [stop_event["stop"][2:] for stop_event in self.stop_events]
+        if returned in reported:
+            del self.stop_events[reported.index(returned)]
+            self.meter(agent)
+        self.stop_events = [result]
 
 
 def _structured_output_request(ctx: InvokeModelContext) -> "tuple[list[ToolSpec], type[BaseModel] | None]":
@@ -978,7 +989,7 @@ def _make_invoke_model_terminal(
     tracer: Tracer,
     model_state: dict[str, Any],
     invocation_context: InvocationContext,
-    finished_call: _FinishedCall,
+    finished_calls: _FinishedCalls,
 ) -> "Callable[[InvokeModelContext], AsyncGenerator[Any, None]]":
     """Create the terminal function for InvokeModelStage middleware.
 
@@ -986,8 +997,8 @@ def _make_invoke_model_terminal(
     ``agent._model_state`` directly, so middleware cannot influence model state. The
     caller writes this dict back to the agent after the chain completes successfully.
     A call adds the usage its stream reported to ``invocation_context``, even if it then raises or its consumer
-    stops; such a call is also metered here, since the retry loop sees no result for it. A finished call is left in
-    ``finished_call`` for the loop.
+    stops; such a call is also metered here, since the retry loop sees no result for it. Finished calls are left in
+    ``finished_calls`` for the loop.
     """
 
     async def terminal(ctx: InvokeModelContext) -> AsyncGenerator[Any, None]:
@@ -1031,7 +1042,7 @@ def _make_invoke_model_terminal(
                             streamed_metadata = event.chunk["metadata"]
                         elif isinstance(event, ModelStopReason):
                             streamed_metadata = None
-                            finished_call.stop_event = event
+                            finished_calls.stop_events.append(event)
                         yield event
 
                 stop_reason, message, usage, metrics = event["stop"]

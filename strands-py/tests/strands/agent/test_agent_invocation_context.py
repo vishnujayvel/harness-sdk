@@ -1,6 +1,7 @@
 """Tests for request-wide limits and usage accounting via ``InvocationContext``."""
 
 import asyncio
+from contextlib import nullcontext
 
 import pytest
 from pydantic import BaseModel
@@ -21,6 +22,7 @@ from strands.hooks import (
     BeforeModelCallEvent,
     MessageAddedEvent,
 )
+from strands.interrupt import Interrupt, InterruptException
 from strands.middleware.stages import InvokeModelStage
 from strands.tools.executors import SequentialToolExecutor
 from strands.types._events import ModelStopReason
@@ -442,6 +444,89 @@ async def test_invoke_async_meters_a_finished_call_when_a_later_step_raises(rais
 
     assert before_invocation[0].invocation_context.usage == {"turns_taken": 1, **_usage(3, 4)}
     assert agent.event_loop_metrics.accumulated_usage == _usage(3, 4)
+
+
+def _call_twice_and(end_with):
+    async def middleware(context, next_fn):
+        results = []
+        for _ in range(2):
+            async for event in next_fn(context):
+                if isinstance(event, ModelStopReason):
+                    results.append(event)
+                else:
+                    yield event
+        if end_with == "raise":
+            raise RuntimeError("failed after the calls")
+        if end_with == "interrupt":
+            raise InterruptException(Interrupt(id="i1", name="approve"))
+        yield results[0] if end_with == "first_result" else results[1]
+
+    return middleware
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "end_with, exp_error",
+    [
+        ("first_result", nullcontext()),
+        ("second_result", nullcontext()),
+        ("raise", pytest.raises(RuntimeError, match="failed after the calls")),
+        ("interrupt", nullcontext()),
+    ],
+)
+async def test_invoke_async_meters_every_call_a_wrap_middleware_finishes(end_with, exp_error):
+    """Regression test for https://github.com/strands-agents/harness-sdk/issues/7216."""
+    model = MockedModelProvider([_text("first"), _text("second")], [_usage(1, 1), _usage(10, 10)])
+    agent = Agent(model=model, retry_strategy=None, callback_handler=None)
+    agent.add_middleware(InvokeModelStage.Wrap, _call_twice_and(end_with))
+    before_invocation = []
+    agent.hooks.add_callback(BeforeInvocationEvent, before_invocation.append)
+
+    with exp_error:
+        await agent.invoke_async("go")
+
+    assert before_invocation[0].invocation_context.usage == {"turns_taken": 1, **_usage(11, 11)}
+    assert agent.event_loop_metrics.accumulated_usage == _usage(11, 11)
+
+
+@pytest.mark.asyncio
+async def test_invoke_async_meters_only_the_result_when_middleware_sums_the_usage_of_its_calls():
+    async def call_twice_and_sum(context, next_fn):
+        results = []
+        for _ in range(2):
+            async for event in next_fn(context):
+                if isinstance(event, ModelStopReason):
+                    results.append(event["stop"])
+                else:
+                    yield event
+        stop_reason, message, usage, metrics = results[1]
+        total = {key: results[0][2][key] + usage[key] for key in usage}
+        yield ModelStopReason(stop_reason=stop_reason, message=message, usage=total, metrics=metrics)
+
+    model = MockedModelProvider([_text("first"), _text("second")], [_usage(1, 1), _usage(10, 10)])
+    agent = Agent(model=model, callback_handler=None)
+    agent.add_middleware(InvokeModelStage.Wrap, call_twice_and_sum)
+
+    result = await agent.invoke_async("go")
+
+    assert result.metrics.accumulated_usage == _usage(11, 11)
+
+
+@pytest.mark.asyncio
+async def test_invoke_async_meters_a_result_whose_usage_middleware_rebuilt_once():
+    async def rebuild_usage(context, next_fn):
+        async for event in next_fn(context):
+            if isinstance(event, ModelStopReason):
+                stop_reason, message, _, metrics = event["stop"]
+                event = ModelStopReason(stop_reason=stop_reason, message=message, usage=_usage(5, 6), metrics=metrics)
+            yield event
+
+    agent = Agent(model=MockedModelProvider([_text("done")], [_usage(3, 4)]), callback_handler=None)
+    agent.add_middleware(InvokeModelStage.Wrap, rebuild_usage)
+
+    result = await agent.invoke_async("go")
+
+    assert result.metrics.accumulated_usage == _usage(5, 6)
 
 
 class _HangsAfterMetadataModel(MockedModelProvider):
