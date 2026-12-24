@@ -214,9 +214,14 @@ def _one_of(message: str, *branches: tuple[type | Callable[[object], bool], Any]
     return Annotated[union, SkipValidation, BeforeValidator(validate)]
 
 
+# The blank strings harness-ts and harness-rs reject: Unicode White_Space plus U+FEFF. ``str.strip`` and ``\s`` also
+# match the U+001C-U+001F separators, which are not White_Space.
+_BLANK = re.compile(r"(?:[^\S\x1c-\x1f]|\ufeff)*")
+
+
 def _non_blank_str(message: str = "Input should be a non-empty string") -> Any:
     def validate(value: str) -> str:
-        if not value.strip():
+        if _BLANK.fullmatch(value):
             raise PydanticCustomError("string_blank", message)
         return value
 
@@ -229,7 +234,7 @@ def _record(value: Any) -> Any:
     def check_keys(record: object) -> object:
         if isinstance(record, dict):
             for key in record:
-                if not isinstance(key, str) or not key.strip():
+                if not isinstance(key, str) or _BLANK.fullmatch(key):
                     raise PydanticCustomError(
                         "dict_key_blank", "Object keys should be non-empty strings, got {key}", {"key": repr(key)}
                     )

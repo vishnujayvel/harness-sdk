@@ -671,6 +671,24 @@ def test_config_rejects_malformed_values(key, value, message):
         normalize_harness_agent_config({key: value})
 
 
+# https://github.com/strands-agents/harness-sdk/issues/7301
+# harness-ts/test/config.test.ts checks the same strings.
+@pytest.mark.parametrize("blank", [" ", "\u0085", "\ufeff", "\u3000", " \u0085\ufeff"])
+def test_config_rejects_unicode_blank_strings(blank):
+    with pytest.raises(ValueError, match="name: Input should be a non-empty string"):
+        normalize_harness_agent_config({"name": blank})
+    with pytest.raises(ValueError, match="agentConfigModules: Object keys should be non-empty strings"):
+        normalize_harness_agent_config({"agentConfigModules": {blank: {"module": "m"}}})
+
+
+@pytest.mark.parametrize("text", ["x", " x ", "\u0085x", "\ufeffx", "\u001c", "\u001f", "\u200b"])
+def test_config_keeps_strings_with_a_non_blank_character(text):
+    config = normalize_harness_agent_config({"name": text, "agentConfigModules": {text: {"module": "m"}}})
+
+    assert config["name"] == text
+    assert list(config["agentConfigModules"]) == [text]
+
+
 def test_config_reports_every_problem_on_its_own_line():
     with pytest.raises(ValueError) as info:
         normalize_harness_agent_config({"name": "", "session": {"id": "", "path": "x"}})
