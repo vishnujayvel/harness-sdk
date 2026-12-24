@@ -509,6 +509,23 @@ describe('HarnessAgentConfig', () => {
     expect(() => normalizeHarnessAgentConfig(config)).toThrow(`Invalid agent config:\n${message}`)
   })
 
+  // https://github.com/strands-agents/harness-sdk/issues/7301
+  it.each([' ', '\u0085', '\ufeff', '\u3000', ' \u0085\ufeff'])('rejects the blank string %j', (blank) => {
+    expect(() => normalizeHarnessAgentConfig({ name: blank })).toThrow('name must be a non-empty string.')
+    expect(() => normalizeHarnessAgentConfig({ agentConfigModules: { [blank]: { module: 'm' } } })).toThrow(
+      'agentConfigModules has an invalid key'
+    )
+  })
+
+  it.each(['x', ' x ', '\u0085x', '\ufeffx', '\u001c', '\u001f', '\u200b'])(
+    'keeps %j, which has a non-blank character',
+    (text) => {
+      const config = normalizeHarnessAgentConfig({ name: text, agentConfigModules: { [text]: { module: 'm' } } })
+      expect(config.name).toBe(text)
+      expect(Object.keys(config.agentConfigModules)).toEqual([text])
+    }
+  )
+
   it('keeps module reference extras, an empty files list and repeated dependency versions', () => {
     const config = normalizeHarnessAgentConfig({
       tools: [{ module: './tool.ts', files: [], foo: 1 }],

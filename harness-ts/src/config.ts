@@ -67,11 +67,14 @@ export const BUILTIN_PLUGIN_NAMES = ['todos', 'environment'] as const
 export type BuiltinToolName = (typeof BUILTIN_TOOL_NAMES)[number]
 export type BuiltinPluginName = (typeof BUILTIN_PLUGIN_NAMES)[number]
 
+// The blank strings harness-rs rejects: Unicode White_Space plus U+FEFF. `trim` and `\s` omit U+0085.
+const BLANK = /^[\s\u0085]*$/u
+
 // Messages read as predicates so `formatIssues` can prefix the JSON path
 // (`builtinTools.shell.description must be a non-empty string.`).
 const NonEmptyString = z
   .string({ error: 'must be a non-empty string.' })
-  .refine((value) => value.trim() !== '', 'must be a non-empty string.')
+  .refine((value) => !BLANK.test(value), 'must be a non-empty string.')
 const NonEmptyStrings = z.array(NonEmptyString, { error: 'must be an array of non-empty strings.' })
 const Bool = z.boolean({ error: 'must be a boolean.' })
 
