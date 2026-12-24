@@ -1035,7 +1035,8 @@ Each section maps one TS spec file to the Rust test module that ports it. `Porte
     invocation (compile-time), so the test makes the call from a tool through its context's agent, which never records,
     and also checks a non-recording `agent.tool` call.
   - "propagates errors when tool throws" becomes an error result (tools return values).
-  - Rust adds an interrupt reported as an error result.
+  - Rust adds an interrupt reported as an error result and the leading user message cases
+    ([#6808](https://github.com/strands-agents/harness-sdk/issues/6808)).
   - Not ported yet: "clears cancel state a direct stop call sets, so the next invocation runs to completion", "reaches
     a running direct tool call through its cancelSignal", "leaves the agent idle when a $name direct tool call fails",
     "stops counting a .stream() direct call that the caller breaks out of"
