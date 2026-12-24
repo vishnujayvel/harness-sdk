@@ -680,6 +680,86 @@ async fn meters_a_finished_call_whose_wrap_middleware_throws_as_the_request_does
     assert_eq!(agent.metrics().accumulated_usage, usage(3, 4, 7));
 }
 
+/// Calls the model twice, then ends as `end_with` says: with one of the results, a changed second result or an error.
+fn call_twice(end_with: &'static str) -> Middleware<InvokeModelStage> {
+    InvokeModelStage::wrap(move |context, next| {
+        StageStream::new(async_stream::stream! {
+            let mut results = Vec::new();
+            for _ in 0..2 {
+                let mut inner = next.call(context.clone());
+                while let Some(item) = inner.next().await {
+                    match item {
+                        StageItem::Done(outcome) => results.push(outcome),
+                        event => yield event,
+                    }
+                }
+            }
+            yield StageItem::Done(match end_with {
+                "first result" => results.remove(0),
+                "second result" => results.remove(1),
+                "summed usage" => results.remove(1).map(|mut second| {
+                    second.result.metadata = Some(ModelMetadataEvent::new().with_usage(usage(11, 11, 22)));
+                    second
+                }),
+                "no metadata" => results.remove(1).map(|mut second| {
+                    second.result.metadata = None;
+                    second
+                }),
+                _ => Err(Error::other("middleware failed").into()),
+            });
+        })
+    })
+}
+
+// Regression guard for https://github.com/strands-agents/harness-sdk/issues/7216
+#[tokio::test]
+async fn meters_every_call_a_wrap_middleware_finishes_as_the_request_does() {
+    for end_with in ["first result", "second result", "summed usage", "no metadata", "error"] {
+        let model = MockModel::new()
+            .with_turn(text_with_usage("first", usage(1, 1, 2)))
+            .with_turn(text_with_usage("second", usage(10, 10, 20)));
+        let mut agent = Agent::builder()
+            .model(model)
+            .retry_strategy(vec![])
+            .printer(false)
+            .build()
+            .unwrap();
+        agent.add_middleware(call_twice(end_with));
+        let request_context = Arc::new(Mutex::new(None));
+        let slot = request_context.clone();
+        agent.add_hook(move |event: &mut BeforeInvocationEvent<'_>| {
+            *slot.lock().unwrap() = event.invocation_context().cloned();
+        });
+
+        let outcome = agent.invoke("go").await;
+
+        assert_eq!(outcome.is_err(), end_with == "error", "{end_with}");
+        let request = request_context.lock().unwrap().take().unwrap().usage();
+        assert_eq!(
+            (request.turns_taken, request.usage),
+            (1, usage(11, 11, 22)),
+            "{end_with}"
+        );
+        assert_eq!(agent.metrics().accumulated_usage, usage(11, 11, 22), "{end_with}");
+    }
+}
+
+#[tokio::test]
+async fn meters_a_result_whose_metadata_a_wrap_middleware_rebuilt_once() {
+    let mut agent = agent(MockModel::new().with_turn(text_with_usage("done", usage(3, 4, 7))));
+    agent.add_middleware(InvokeModelStage::wrap(|context, next| {
+        next.call(context).map_result(|result| async move {
+            let mut result = result?;
+            result.result.metadata = Some(ModelMetadataEvent::new().with_usage(usage(5, 6, 11)));
+            Ok(result)
+        })
+    }));
+
+    agent.invoke("go").await.unwrap();
+
+    assert_eq!(agent.metrics().accumulated_usage, usage(5, 6, 11));
+}
+
 #[tokio::test]
 async fn counts_the_usage_of_a_call_cancelled_on_its_stream_event_in_the_request_and_the_metrics() {
     for cancel_on in ["modelMessageStartEvent", "modelMetadataEvent"] {

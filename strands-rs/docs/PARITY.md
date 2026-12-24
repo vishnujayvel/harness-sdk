@@ -553,7 +553,8 @@ Each section maps one TS spec file to the Rust test module that ports it. `Porte
   - Rust adds usage counted when the agent stream is dropped after the metadata or while a wrap middleware awaits
     after `Done`, and when a wrap middleware drops the model stream after the metadata. TS loses the first and last of
     these, a TS bug ([#7220](https://github.com/strands-agents/harness-sdk/issues/7220)).
-  - Rust adds tests for the model terminal's cancel and stream-ends-without-a-result branches
+  - Rust adds tests for the model terminal's cancel and stream-ends-without-a-result branches, and for every call a
+    wrap middleware finishes ([#7216](https://github.com/strands-agents/harness-sdk/issues/7216))
 
 ### `src/agent/__tests__/agent.model-retry.test.ts`
 

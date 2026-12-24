@@ -1085,7 +1085,7 @@ impl Agent {
         let model_state = self.local.model_state().snapshot();
         let latest_model_state: Arc<Mutex<Option<StateStore>>> = Arc::default();
         let invoked: Arc<Mutex<Option<Arc<dyn Model>>>> = Arc::default();
-        let finished: Arc<Mutex<Option<ModelMetadataEvent>>> = Arc::default();
+        let finished: FinishedMetadata = Arc::default();
         let context = InvokeModelContext {
             agent: self
                 .local
@@ -1116,15 +1116,17 @@ impl Agent {
             finished: finished.clone(),
         });
         let stream = self.local.middleware().invoke::<InvokeModelStage>(context, terminal);
-        let finished_call = FinishedCall {
+        let finished_calls = FinishedCalls {
             meter: self.local.meter().clone(),
             finished: finished.clone(),
         };
         let outcome = self.drive_model_stage(run, stream).await;
-        if outcome.is_ok() {
-            finished.lock().unwrap_or_else(PoisonError::into_inner).take();
+        if let Ok(result) = &outcome
+            && let Some(metadata) = &result.metadata
+        {
+            finished_calls.exclude(metadata);
         }
-        drop(finished_call);
+        drop(finished_calls);
         let invoked = invoked.lock().unwrap_or_else(PoisonError::into_inner).take();
         let latest_model_state = latest_model_state.lock().unwrap_or_else(PoisonError::into_inner).take();
         if outcome.is_ok()
@@ -1404,20 +1406,35 @@ struct ModelTerminal {
     invoked: Arc<Mutex<Option<Arc<dyn Model>>>>,
     latest_call_tools: CallToolsRecord,
     meter: Arc<Mutex<Meter>>,
-    /// The metadata of the last call that finished, for the agent to meter if the chain fails or is dropped.
-    finished: Arc<Mutex<Option<ModelMetadataEvent>>>,
+    finished: FinishedMetadata,
 }
 
-/// Meters a call that reached `Done` if the chain above the terminal then fails or is dropped.
-struct FinishedCall {
+/// The metadata of each finished call that the agent has yet to meter.
+type FinishedMetadata = Arc<Mutex<Vec<ModelMetadataEvent>>>;
+
+/// Meters the calls that reached `Done` and are still in `finished` when the chain above the terminal returns, fails
+/// or is dropped.
+struct FinishedCalls {
     meter: Arc<Mutex<Meter>>,
-    finished: Arc<Mutex<Option<ModelMetadataEvent>>>,
+    finished: FinishedMetadata,
 }
 
-impl Drop for FinishedCall {
+impl FinishedCalls {
+    /// Leaves out the call the chain's result came from, which the agent meters itself. A result with metadata of its
+    /// own, not a call's, is metered instead of the calls: middleware may have rebuilt or summed their usage.
+    fn exclude(&self, returned: &ModelMetadataEvent) {
+        let mut finished = self.finished.lock().unwrap_or_else(PoisonError::into_inner);
+        match finished.iter().position(|metadata| metadata == returned) {
+            Some(index) => drop(finished.remove(index)),
+            None => finished.clear(),
+        }
+    }
+}
+
+impl Drop for FinishedCalls {
     fn drop(&mut self) {
-        let finished = self.finished.lock().unwrap_or_else(PoisonError::into_inner).take();
-        if let Some(metadata) = finished {
+        let finished = std::mem::take(&mut *self.finished.lock().unwrap_or_else(PoisonError::into_inner));
+        for metadata in finished {
             self.meter
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
@@ -1537,7 +1554,11 @@ fn model_terminal(terminal: ModelTerminal) -> TerminalFn<InvokeModelStage> {
                             result.metadata.as_ref().and_then(|metadata| metadata.usage.as_ref()),
                             &terminal.invocation_context,
                         );
-                        *terminal.finished.lock().unwrap_or_else(PoisonError::into_inner) = result.metadata.clone();
+                        terminal
+                            .finished
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .extend(result.metadata.clone());
                         yield StageItem::Done(Ok(InvokeModelResult::new(result)));
                         return;
                     }
