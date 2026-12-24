@@ -599,8 +599,9 @@ pub(crate) struct Assembly {
 /// Builds a preconfigured Strands agent with the harness defaults.
 ///
 /// Every default is overridable through [`HarnessAgentOptions`], and the result is a plain
-/// [`Agent`] that can be changed further. Resolution is async because MCP servers are connected
-/// here.
+/// [`Agent`] that can be changed further. Resolution is async because the MCP server config is
+/// loaded here. The agent connects its MCP servers, registers plugin and memory tools, and
+/// restores a saved session in [`Agent::initialize`], which the first invocation calls.
 ///
 /// ```no_run
 /// use strands_harness::{HarnessAgentOptions, create_harness};

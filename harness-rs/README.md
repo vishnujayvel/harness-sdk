@@ -393,12 +393,13 @@ fn inline_servers() -> Result<HarnessAgentOptions, serde_json::Error> {
 }
 ```
 
-Servers are connected inside `create_harness`, which is why it's async. A server that fails to start contributes no
-tools rather than taking the agent down; set `"continueOnError": false` on a server to make its failure fatal. Each
-server's tools are namespaced as `<server>_<tool>` (characters outside `[A-Za-z0-9_-]` in the server name become `_`)
-so two servers exposing the same tool don't clash; set a server's `"prefix"` to choose the namespace, or `"prefix": ""`
-to opt out. An SDK `McpServersSource` works too, for typed server configs. This needs the `mcp` feature; without it,
-setting `mcp_servers` fails `create_harness`.
+`create_harness` loads the server config, which is why it's async. The agent connects the servers in
+`Agent::initialize`, which the first invocation calls. A server that fails to start contributes no tools rather than
+taking the agent down; set `"continueOnError": false` on a server to make its failure fatal. Each server's tools are
+namespaced as `<server>_<tool>` (characters outside `[A-Za-z0-9_-]` in the server name become `_`) so two servers
+exposing the same tool don't clash; set a server's `"prefix"` to choose the namespace, or `"prefix": ""` to opt out. An
+SDK `McpServersSource` works too, for typed server configs. This needs the `mcp` feature; without it, setting
+`mcp_servers` fails `create_harness`.
 
 ## Reaching the web
 
