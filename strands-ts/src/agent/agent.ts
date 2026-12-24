@@ -462,8 +462,11 @@ const REFUSAL_STOP_REASONS: ReadonlySet<StopReason> = new Set<StopReason>(['cont
 /** Result returned by tool-execution generators, threading the AfterToolsEvent back to the main loop. */
 type ToolsExecutionResult = { message: Message; afterToolsEvent: AfterToolsEvent; toolsSkipped: boolean }
 
-/** Model reached by the middleware terminal; empty when the chain short-circuits or fails before reaching it. */
-type InvokedModelRef = { model?: Model; finished?: ModelMetadataEvent | undefined }
+/**
+ * Last model reached by the middleware terminal and the metadata of each call that finished there; both empty when
+ * the chain short-circuits or fails before reaching it.
+ */
+type InvokedModelRef = { model?: Model; finished: (ModelMetadataEvent | undefined)[] }
 
 /** How a turn that ended without a tool call continues: retry with the structured output tool forced, or end. */
 type TextTurnOutcome = { retry: true } | { retry: false; stopReason: StopReason; structuredOutput?: JSONValue }
@@ -2866,7 +2869,7 @@ export class Agent implements LocalAgent, InvokableAgent {
         }
       }
 
-      const invokedModelRef: InvokedModelRef = {}
+      const invokedModelRef: InvokedModelRef = { finished: [] }
       try {
         const result = yield* this._invokeModelWithMiddleware(
           invocationState,
@@ -2880,8 +2883,7 @@ export class Agent implements LocalAgent, InvokableAgent {
         const routedModel = this._modelRouter?.getRoutedModel(this, invocationState) ?? selectedModel
         const model = invokedModelRef.model ?? selectedModel
 
-        this._meter.updateCycle(result.metadata)
-        invokedModelRef.finished = undefined
+        this._meterFinishedCalls(invokedModelRef.finished, result)
 
         if (result.stopReason === 'toolUse' && !result.message.content.some((block) => block.type === 'toolUseBlock')) {
           throw new EmptyToolUseError()
@@ -2922,8 +2924,8 @@ export class Agent implements LocalAgent, InvokableAgent {
 
         return result
       } catch (error) {
-        // A call that finished before something above the terminal threw is metered here.
-        this._meter.updateCycle(invokedModelRef.finished)
+        // Calls that finished before something above the terminal threw are metered here.
+        this._meterFinishedCalls(invokedModelRef.finished)
         const routedModel = this._modelRouter?.getRoutedModel(this, invocationState) ?? selectedModel
         // A failure before the terminal ran (e.g. in input middleware) is attributed to the routed model.
         const failedModel = invokedModelRef.model ?? routedModel
@@ -2954,6 +2956,25 @@ export class Agent implements LocalAgent, InvokableAgent {
     }
   }
 
+  /**
+   * Meters the calls the terminal finished and empties the list. A chain result that carries metadata of its own, not
+   * a call's, is metered instead of them: middleware may have rebuilt or summed their usage.
+   */
+  private _meterFinishedCalls(finished: (ModelMetadataEvent | undefined)[], result?: StreamAggregatedResult): void {
+    const calls = finished.splice(0)
+    const returned = result?.metadata
+    if (returned !== undefined) {
+      // By value, because middleware may copy the metadata.
+      const measured = (metadata?: ModelMetadataEvent): string => JSON.stringify([metadata?.usage, metadata?.metrics])
+      const index = calls.findIndex((metadata) => measured(metadata) === measured(returned))
+      if (index === -1) calls.length = 0
+      else calls.splice(index, 1)
+      // The returned call goes last, because the meter reads the latest context size from it.
+      calls.push(returned)
+    }
+    for (const metadata of calls) this._meter.updateCycle(metadata)
+  }
+
   private _modelForAttempt(invocationState: InvocationState): Model {
     return this._modelRouter?.getRoutedModel(this, invocationState) ?? this.model
   }
@@ -2971,7 +2992,7 @@ export class Agent implements LocalAgent, InvokableAgent {
    *
    * @param invocationState - Per-invocation state shared across hooks and tools
    * @param selectedModel - Model the chain starts with; middleware may replace it
-   * @param invokedModelRef - Slot filled with the model the terminal actually invoked and its finished call's metadata
+   * @param invokedModelRef - Slot filled with the model the terminal actually invoked and its finished calls' metadata
    * @param toolChoice - Optional tool choice to force specific tool usage
    * @param projectedInputTokens - Estimated input token count for this call
    * @param structuredOutputSchema - Schema the call must produce, passed on the structured output retry
@@ -3053,7 +3074,7 @@ export class Agent implements LocalAgent, InvokableAgent {
             iterResult = await self._tracer.withSpanContext(modelSpan, () => modelGen.next())
           }
 
-          invokedModelRef.finished = iterResult.value.metadata
+          invokedModelRef.finished.push(iterResult.value.metadata)
           const usage = iterResult.value.metadata?.usage
           const metrics = iterResult.value.metadata?.metrics
           self._tracer.endModelInvokeSpan(modelSpan, {

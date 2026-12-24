@@ -16,7 +16,7 @@ import { Message, TextBlock } from '../../types/messages.js'
 import { anyTrackingId } from '../../__fixtures__/message-helpers.js'
 import { ModelThrottledError } from '../../errors.js'
 import { InvokeModelStage } from '../../middleware/index.js'
-import { accumulateUsage } from '../../models/streaming.js'
+import { accumulateUsage, ModelMetadataEvent } from '../../models/streaming.js'
 import { ConstantBackoff } from '../../retry/backoff-strategy.js'
 import { DefaultModelRetryStrategy } from '../../retry/default-model-retry-strategy.js'
 
@@ -228,6 +228,106 @@ describe('Agent request-wide limits', () => {
       requestUsage: { turnsTaken: 1, inputTokens: 3, outputTokens: 4, totalTokens: 7 },
       agentUsage: { inputTokens: 3, outputTokens: 4, totalTokens: 7 },
     })
+  })
+
+  // Regression guard for https://github.com/strands-agents/harness-sdk/issues/7216
+  it.each(['firstResult', 'secondResult', 'copiedResult', 'throw'])(
+    'meters every call a wrap middleware finishes when it ends with %s, as the request does',
+    async (endWith) => {
+      const agent = new Agent({
+        model: new MockMessageModel()
+          .addTurn({ type: 'textBlock', text: 'first' }, { usage: { inputTokens: 1, outputTokens: 1, totalTokens: 2 } })
+          .addTurn(
+            { type: 'textBlock', text: 'second' },
+            { usage: { inputTokens: 10, outputTokens: 10, totalTokens: 20 } }
+          ),
+        retryStrategy: null,
+        printer: false,
+      })
+      agent.addMiddleware(InvokeModelStage, async function* (context, next) {
+        const first = yield* next(context)
+        const second = yield* next(context)
+        if (endWith === 'throw') throw new Error('middleware failed')
+        if (endWith === 'copiedResult') {
+          return { result: { ...second.result, metadata: new ModelMetadataEvent(second.result.metadata!) } }
+        }
+        return endWith === 'firstResult' ? first : second
+      })
+      let requestContext: InvocationContext | undefined
+      agent.addHook(BeforeInvocationEvent, (event) => {
+        requestContext = event.invocationContext
+      })
+
+      const run = agent.invoke('go')
+      if (endWith === 'throw') await expect(run).rejects.toThrow('middleware failed')
+      else await run
+
+      expect({
+        requestUsage: requestContext?.usage,
+        agentUsage: agent.metrics.accumulatedUsage,
+      }).toEqual({
+        requestUsage: { turnsTaken: 1, inputTokens: 11, outputTokens: 11, totalTokens: 22 },
+        agentUsage: { inputTokens: 11, outputTokens: 11, totalTokens: 22 },
+      })
+    }
+  )
+
+  it('meters only the result when a wrap middleware sums the usage of its calls into it', async () => {
+    const agent = new Agent({
+      model: new MockMessageModel()
+        .addTurn({ type: 'textBlock', text: 'first' }, { usage: { inputTokens: 1, outputTokens: 1, totalTokens: 2 } })
+        .addTurn(
+          { type: 'textBlock', text: 'second' },
+          { usage: { inputTokens: 10, outputTokens: 10, totalTokens: 20 } }
+        ),
+      printer: false,
+    })
+    agent.addMiddleware(InvokeModelStage, async function* (context, next) {
+      const first = yield* next(context)
+      const second = yield* next(context)
+      const usage = { ...first.result.metadata!.usage! }
+      accumulateUsage(usage, second.result.metadata!.usage!)
+      return { result: { ...second.result, metadata: new ModelMetadataEvent({ type: 'modelMetadataEvent', usage }) } }
+    })
+
+    const result = await agent.invoke('go')
+
+    expect(result.metrics?.accumulatedUsage).toEqual({ inputTokens: 11, outputTokens: 11, totalTokens: 22 })
+  })
+
+  it('meters a finished call whose result a wrap middleware returns without metadata', async () => {
+    const usage = { inputTokens: 3, outputTokens: 4, totalTokens: 7 }
+    const agent = new Agent({
+      model: new MockMessageModel().addTurn({ type: 'textBlock', text: 'done' }, { usage }),
+      printer: false,
+    })
+    agent.addMiddleware(InvokeModelStage, async function* (context, next) {
+      const { result } = yield* next(context)
+      return { result: { message: result.message, stopReason: result.stopReason } }
+    })
+
+    const result = await agent.invoke('go')
+
+    expect(result.metrics?.accumulatedUsage).toEqual(usage)
+  })
+
+  it('meters a result whose metadata a wrap middleware rebuilt once', async () => {
+    const usage = { inputTokens: 5, outputTokens: 6, totalTokens: 11 }
+    const agent = new Agent({
+      model: new MockMessageModel().addTurn(
+        { type: 'textBlock', text: 'done' },
+        { usage: { inputTokens: 3, outputTokens: 4, totalTokens: 7 } }
+      ),
+      printer: false,
+    })
+    agent.addMiddleware(InvokeModelStage, async function* (context, next) {
+      const { result } = yield* next(context)
+      return { result: { ...result, metadata: new ModelMetadataEvent({ type: 'modelMetadataEvent', usage }) } }
+    })
+
+    const result = await agent.invoke('go')
+
+    expect(result.metrics?.accumulatedUsage).toEqual(usage)
   })
 
   it.each(['modelMessageStartEvent', 'modelMetadataEvent'])(
