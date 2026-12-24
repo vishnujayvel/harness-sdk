@@ -468,7 +468,7 @@ export class Graph implements MultiAgent {
 
       this._tracer.endMultiAgentSpan(multiAgentSpan, {
         duration: Date.now() - state.startTime,
-        ...(result && { usage: result.usage }),
+        ...(result && { usage: result.usage, content: result.content }),
         ...(caughtError && { error: caughtError }),
       })
 
